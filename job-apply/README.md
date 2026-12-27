@@ -30,7 +30,7 @@
 | `boss_search.py` / `boss_apply.py` | **BOSS直聘** 搜索 / 投递 |
 | `zhaopin_search.py` / `zhaopin_apply.py` | **智联招聘** 搜索 / 投递 |
 | `job51_search.py` / `job51_apply.py` | **前程无忧** 搜索 / 投递 |
-| `send_resumes.py` | **对方消息自动处理**（对方发来消息 → 自动回复 `config.json → apply.auto_reply`；索要简历 → 同时发简历；猎聘/BOSS/智联；每次投递任务开始时检查上一轮投递后的会话；`--platform` / `--job` / `--submit`） |
+| `send_resumes.py` | **对方消息自动处理**（索要简历 → 发简历，每岗位只投一次；单纯聊天 → 回复 `config.json → apply.auto_reply` 自动回复语，每岗位只回一次；只检查最近 14 天内沟通的岗位；猎聘/BOSS/智联；每次投递任务开始时（第 0.5 步）运行；`--platform` / `--job` / `--days` / `--submit`） |
 | `recon.py` / `diag.py` | 页面侦察 / 诊断 |
 | `data/` | `jobs_*.json`、`candidates_*.md`、`applications.json`（投递记录）、`screenshots/` |
 | `profiles/liepin/` | 共享 Chrome 的资料目录（含四个平台登录态；勿分享） |
@@ -51,7 +51,8 @@ $py = ".venv\Scripts\python.exe"
 & $py -X utf8 zhaopin_search.py    # 智联 → data/jobs_zhaopin.json
 & $py -X utf8 job51_search.py      # 前程无忧 → data/jobs_job51.json
 
-# 对方发来消息 → 自动回复；索要简历 → 同时发简历（默认演练；--submit 才真正发送；--platform liepin|boss|zhaopin；--job <id>）
+# 对方索要简历 → 发简历（每岗位一次）；对方单纯聊天 → 回复自动回复语（每岗位一次）；只查最近 14 天沟通的岗位（--days）
+# 默认演练（只检测不发送）；--submit 才真正发送；--platform liepin|boss|zhaopin；--job <id>；--days 14（0=不限）
 & $py -X utf8 send_resumes.py                                   # 演练：只检测
 & $py -X utf8 send_resumes.py --platform boss --submit          # 真实发送（BOSS直聘）
 
@@ -80,13 +81,13 @@ $py = ".venv\Scripts\python.exe"
 ## 对方消息自动处理（`send_resumes.py`）
 
 - **时机**：每次投递任务开始时（`auto_run.py` 第 0.5 步；SKILL 手动执行也同样先做）。处理的是「上一轮投递之后」对方发来的留言。
-- **范围**：`data/applications.json` 里 status=submitted 的已投递岗位（= 已沟通过的岗位）对应的平台会话。
-- **判定**：只看「对方在我方最后一条消息之后」的留言：
-  - **任何新消息 → 自动回复**：文案 `config.json → apply.auto_reply`：`text` 是正文；`github_url` 填了之后自动在末尾追加 `github_text`（`{url}` 替换为链接）；`enabled=false` 可关闭。按「对方这段留言整体」的签名去重（对方每发来一段新留言就回复一次）。
-  - **索要简历 → 同时发简历**：文字命中（发/给/提供/传 + 简历、简历 + 发/看看、求/方便/需要 + 简历 等，带「不用发/简历不合适/已收到」等否定排除）；智联的「我想要一份你的简历，你是否同意？」卡片也算。按「索要留言」的签名去重（同一条索要只发一次）；BOSS 发简历后的 system 消息（「对方已同意，您的附件简历已发送给对方」）不算边界，所以发过简历还没发自动回复时会补发自动回复，之后也不会重复发简历。
+- **范围**：`data/applications.json` 里 status=submitted 的已投递岗位（= 已沟通过的岗位）对应的平台会话，**且沟通（投递）时间 `submitted_at` 在最近 14 天内**——超过 14 天前沟通的岗位不再检查对方是否回复（`--days` 可调，默认 14；0=不限）。
+- **判定**：只看「对方在我方最后一条消息之后」的留言（两类动作二选一、不叠加）：
+  - **对方在索要简历 → 直接投递简历**：文字命中（发/给/提供/传 + 简历、简历 + 发/看看、求/方便/需要 + 简历 等，带「不用发/简历不合适/已收到」等否定排除）；智联的「我想要一份你的简历，你是否同意？」卡片也算。**同一岗位从头到尾只投递一次**（之后对方再要也不重复发，也不再回自动回复语）。
+  - **对方只是聊天（不是索要简历）→ 回复自动回复语**：文案 `config.json → apply.auto_reply`：`text` 是正文；`github_url` 填了之后自动在末尾追加 `github_text`（`{url}` 替换为链接）；`enabled=false` 可关闭。**同一岗位从头到尾只回复一次**。
 - **发送**：自动回复 = BOSS `#chat-input`(Enter/发送)｜猎聘 `textarea.im-ui-textarea` + 发送按钮｜智联 `textarea.im-sender__input` + `im-sender__send-btn`；简历 = BOSS「发简历 → 确定」；猎聘「发简历 → 立即投递」；智联「同意/发附件」或「发简历 → 选择简历 → 发送」；前程无忧无文字聊天跳过。
-- **去重**：`data/resume_requests.json`（`handled`=简历已发、`replied`=自动回复已发，按 `平台:job_id` + 留言签名；`log` 记录每次检测/发送）；发送成功后在 `applications.json` 写 `resume_sent_at` / `auto_reply_at`。
-- 默认演练（只检测），`--submit` 才真正发送；`--platform` / `--job` 过滤。
+- **去重**：`data/resume_requests.json`（`handled`=简历已发、`replied`=自动回复已发，键=`平台:job_id`，每个岗位各只做一次；`log` 记录每次检测/发送）；发送成功后在 `applications.json` 写 `resume_sent_at` / `auto_reply_at`。
+- 默认演练（只检测），`--submit` 才真正发送；`--platform` / `--job` / `--days` 过滤。
 
 ## 城市码
 
@@ -109,9 +110,9 @@ $py = ".venv\Scripts\python.exe"
 
 ## SKILL 与自动化
 
-- **SKILL**：`~/.claude/skills/resume-auto-apply/SKILL.md`（含 `references/platforms.md`、`references/rules.md`）。说“自动投简历”即可触发：`start.py` 打开四个平台并引导登录 + 四窗口 2×2 平铺（已登录直接继续）→ 第 0.5 步 `send_resumes.py`（对方新消息自动回复 / 索要简历发简历）→ `profile.py --refresh` 刷新用户画像（**在线简历 + 期望职位**，规则自动随简历变化）→ 四平台搜索/演练/投递（**每个招聘平台一个子代理并行执行**）。若出现 `[SKILL_UPDATE_NEEDED]` 说明平台改版或策略变化，需要按 `references/platforms.md` 更新选择器/流程。
+- **SKILL**：`~/.claude/skills/resume-auto-apply/SKILL.md`（含 `references/platforms.md`、`references/rules.md`）。说“自动投简历”即可触发：`start.py` 打开四个平台并引导登录 + 四窗口 2×2 平铺（已登录直接继续）→ 第 0.5 步 `send_resumes.py`（最近 14 天沟通的岗位：索要简历发简历一次 / 单纯聊天回自动回复语一次）→ `profile.py --refresh` 刷新用户画像（**在线简历 + 期望职位**，规则自动随简历变化）→ 四平台搜索/演练/投递（**每个招聘平台一个子代理并行执行**）。若出现 `[SKILL_UPDATE_NEEDED]` 说明平台改版或策略变化，需要按 `references/platforms.md` 更新选择器/流程。
 - **自动化（Windows 计划任务）**：任务名 `JobApplyAutoTwiceDaily`，每周一~周五 **10:00 与 15:00** 运行 `.venv\Scripts\pythonw.exe -X utf8 auto_run.py`（工作目录本目录；`register_task.py` 注册）。
-  - `auto_run.py`：中国工作日判断（`chinese_calendar`，法定节假日/调休；非工作日跳过）→ `start.py` 检查登录并四平台窗口 2×2 平铺（未登录的平台本次跳过并记日志）→ **第 0.5 步 `send_resumes.py --platform <key> --submit`（每平台一个独立子任务：处理上一轮投递后对方的留言——有新消息就自动回复，索要简历就同时发简历）** → `profile.py --refresh` → 四平台各自 `*_search.py` + `*_apply.py --limit 5 --submit` → `sync_outcomes.py` → `self_eval.py`。
+  - `auto_run.py`：中国工作日判断（`chinese_calendar`，法定节假日/调休；非工作日跳过）→ `start.py` 检查登录并四平台窗口 2×2 平铺（未登录的平台本次跳过并记日志）→ **第 0.5 步 `send_resumes.py --platform <key> --submit`（每平台一个独立子任务：仅最近 14 天沟通的岗位——对方索要简历就发简历（每岗位一次）；对方单纯聊天就回自动回复语（每岗位一次））** → `profile.py --refresh` → 四平台各自 `*_search.py` + `*_apply.py --limit 5 --submit` → `sync_outcomes.py` → `self_eval.py`。
   - **平台子代理**：在 Claude Code 里执行投递任务时（SKILL 标准流程），主代理为 4 个平台各启动一个子代理（Agent 工具，并行）分别负责该平台的 `send_resumes.py --platform <key>` → 搜索 → 演练/投递，主代理只做登录、画像、汇总确认和复盘（详见 SKILL.md 的「平台子代理」）。定时任务没有 Claude 子代理，由脚本按平台逐个以独立子进程执行同样的链路。
   - 日志 `data/auto_runs/YYYY-MM-DD.log`、状态 `data/auto_status.json`、改版预警 `data/skill_health.json`。
   - 演练：`python auto_run.py --dry-run --limit 1 --force --platforms liepin`；停用：`Unregister-ScheduledTask -TaskName JobApplyAutoTwiceDaily`。

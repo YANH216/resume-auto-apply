@@ -13,9 +13,9 @@
 - **筛选规则**（`rules.py` / `config.json`）：意外包/驻场/OD/派遣/外包公司名单、招转培骗简历、僵尸岗、工厂/工业管理系统类岗位；
   薪资按城市期望底线 + 必须 ≥13 薪；JD 至少命中 2 个简历技能词；候选按岗位新旧排序。
 - **演练 → 真实投递**：`*_search.py` 搜索筛选 → `*_apply.py`（默认演练不点投递，`--submit` 真投）；投递后到平台投递记录页核对；每日上限、间隔随机。
-- **对方消息自动处理**（`send_resumes.py`）：每次投递任务开始时（`auto_run.py` 第 0.5 步）检查上一轮投递后已沟通岗位的会话：
-  - 对方发来新消息 → 自动回复 `config.json → apply.auto_reply` 文案；
-  - 对方索要简历（文字或智联索要卡片）→ 同时自动发送简历（猎聘/BOSS/智联；前程无忧网页端无文字聊天跳过）。
+- **对方消息自动处理**（`send_resumes.py`）：每次投递任务开始时（`auto_run.py` 第 0.5 步）检查**最近 14 天内沟通（投递）**的已投递岗位会话（超过 14 天前沟通的不再检查对方是否回复）：
+  - 对方索要简历（文字或智联索要卡片）→ **直接发送简历**（同一岗位从头到尾只投递一次）；
+  - 对方只是聊天（不是索要简历）→ 回复 `config.json → apply.auto_reply` 自动回复语（同一岗位从头到尾只回复一次）。
 - **自我评价与概率校准**：`sync_outcomes.py` 同步四平台真实投递状态 → `self_eval.py` 计算简历匹配度、面试邀约概率估算并校准（`data/self_eval/`）。
 - **改版预警**：`skill_health.py` 的选择器/验证码/按钮缺失检测 → `[SKILL_UPDATE_NEEDED]`。
 - **平台子代理**：在 Claude Code 中执行时，主代理为 4 个平台各启动一个子代理并行执行对应平台的投递工作（见 `SKILL.md`「平台子代理」）。
@@ -36,7 +36,7 @@ resume-auto-apply/
     ├── boss_search.py / boss_apply.py  # BOSS直聘
     ├── zhaopin_search.py / zhaopin_apply.py  # 智联招聘
     ├── job51_search.py / job51_apply.py      # 前程无忧
-    ├── send_resumes.py        # 对方新消息→自动回复；索要简历→发简历（第 0.5 步）
+    ├── send_resumes.py        # 索要简历→发简历（每岗位一次）；单纯聊天→自动回复语（每岗位一次）；仅最近14天岗位（第 0.5 步）
     ├── sync_outcomes.py / self_eval.py       # 状态同步 + 自我评价/概率校准
     ├── auto_run.py / register_task.py        # 定时任务入口/注册
     ├── config.example.json    # 配置示例（复制为 config.json 后修改）

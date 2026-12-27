@@ -1,15 +1,18 @@
 # -*- coding: utf-8 -*-
-"""处理对方的沟通：索要简历 → 发简历；任何新消息 → 自动回复（猎聘 / BOSS直聘 / 智联招聘）。
+"""处理对方的沟通：索要简历 → 发简历（每岗位只投一次）；单纯聊天 → 回复自动回复语（每岗位只回一次）。
 
 运行时机：每次投递任务开始时（auto_run.py 第 0.5 步 / SKILL 第 0.5 步）——
 处理「上一轮投递之后」的沟通：查询已投递岗位对应的会话，看对方（HR/猎头）在我方最后一条消息之后
-发了什么：
-  - 只要对方发来了新消息 → 回复 config.json → apply.auto_reply 的自动回复文案
-  - 若对方的消息是在索要简历（如「方便发一份你的简历吗」/ 智联的索要简历卡片）→ 同时把简历发过去
+发了什么（用户 2026-12-27 确认的规则）：
+  - 对方在索要简历（如「方便发一份你的简历吗」/ 智联的索要简历卡片）→ 直接投递简历；
+    同一岗位从头到尾只投递一次（之后对方再要也不重复发，也不再回自动回复语）
+  - 对方只是聊天（不是索要简历）→ 回复 config.json → apply.auto_reply 的自动回复文案；
+    同一岗位从头到尾只回复一次
 
-- 范围：只处理 data/applications.json 里 status=submitted 的已投递岗位（= 已沟通过的岗位）
-- 去重：只看「对方在我方/系统最后一条消息之后」的留言；同一段留言（同一签名）已发送过就不再重复发
-- 记录：data/resume_requests.json（handled=简历已发 / replied=自动回复已发，按 平台:job_id + 留言签名；log 历史）
+- 范围：只处理 data/applications.json 里 status=submitted 的已投递岗位（= 已沟通过的岗位），
+  且沟通（投递）时间 submitted_at 在最近 14 天内的岗位；超过 14 天前沟通的不再检查对方是否回复（--days 可调，0=不限）
+- 去重：只看「对方在我方最后一条消息之后」的留言；同一岗位 简历/自动回复 各只做一次
+  （data/resume_requests.json：handled=简历已发、replied=自动回复已发，键=平台:job_id；log 历史）
 - 默认演练（只检测不发送）；加 --submit 才真正发送
 - 前程无忧：网页端没有文字聊天入口，跳过
 
@@ -116,17 +119,27 @@ def build_auto_reply(cfg: dict | None = None) -> str:
 
 # ---------------------------------------------------------------- 去重 + 动作执行
 
-def _check_prev(state: dict, key: str, resume_sig: str, reply_sig: str) -> tuple[bool, bool]:
-    """返回 (resume_done, reply_done)。
+def _check_prev(state: dict, key: str) -> tuple[bool, bool]:
+    """返回 (resume_done, reply_done)：这个会话（已投递岗位）是否已经发过简历 / 已回复过自动回复语。
 
-    - 简历：按「索要留言」的签名（resume_sig）去重——同一条索要只发一次；对方之后再说别的不会再重复发简历
-    - 自动回复：按「对方这段留言整体」的签名（reply_sig）去重——对方每发来一段新留言就回复一次
+    规则（用户 2026-12-27 确认）：同一个岗位从头到尾——简历只投递一次、自动回复语只回复一次。
     """
     h = (state.get("handled") or {}).get(key)
     r = (state.get("replied") or {}).get(key)
-    resume_done = bool(resume_sig and h and h.get("sig") == resume_sig and str(h.get("status", "")).startswith("sent"))
-    reply_done = bool(r and r.get("sig") == reply_sig and str(r.get("status", "")).startswith("sent"))
+    resume_done = bool(h and str(h.get("status", "")).startswith("sent"))
+    reply_done = bool(r and str(r.get("status", "")).startswith("sent"))
     return resume_done, reply_done
+
+
+def decide_actions(resume_done: bool, reply_done: bool, is_request: bool, reply_text: str) -> tuple[bool, bool]:
+    """按用户规则决定本次动作（返回 need_resume, need_reply）：
+
+    - 对方在索要简历 → 只发简历（同一会话从头到尾只投递一次；不再发自动回复语）
+    - 对方只是聊天（不是索要简历）→ 只回复自动回复语（同一会话从头到尾只回复一次）
+    """
+    if is_request:
+        return (not resume_done), False
+    return False, bool(reply_text) and not reply_done
 
 
 def _fmt_actions(acts: dict) -> str:
@@ -155,7 +168,6 @@ def _process_actions(base: dict, state: dict, submit: bool,
                      send_resume_fn, send_text_fn, reply_text: str) -> dict:
     """演练/真实执行一组动作（发简历 + 自动回复），写状态和日志，返回记录。"""
     key, sig, ts = base["key"], base["sig"], base["ts"]
-    resume_sig = base.get("resume_sig") or sig
     acts: dict = {
         "resume": ({"status": "dry_run_ready"} if not submit else {"status": "pending"}) if need_resume
         else {"status": "already_handled" if has_resume else "not_needed"},
@@ -170,7 +182,7 @@ def _process_actions(base: dict, state: dict, submit: bool,
         status, detail = send_resume_fn()
         acts["resume"] = {"status": status, "detail": detail}
         if str(status).startswith("sent"):
-            state["handled"][key] = {"sig": resume_sig, "at": ts, "status": status,
+            state["handled"][key] = {"sig": sig, "at": ts, "status": status,
                                      "text": (base.get("request_text") or "")[:120]}
             _mark_applied_field(key, resume_sent_at=ts, resume_sent_to_request=True)
     if acts["reply"]["status"] == "pending":
@@ -497,8 +509,8 @@ def process_boss(recs: list[dict], submit: bool, only_jobs: set[str], state: dic
             if not rec or (only_jobs and str(rec.get("job_id")) not in only_jobs):
                 continue
             msgs = c.js(BOSS_MSG_JS) or []
-            # 边界 = 我方最后一条消息之后（系统消息如「对方已同意，您的附件简历已发送给对方」不算边界，
-            # 这样「发过简历但还没发自动回复」时会继续补发自动回复；简历按索要留言签名去重不会重复发）
+            # 边界 = 我方最后一条消息之后（系统消息如「对方已同意，您的附件简历已发送给对方」不算边界；
+            # 简历/自动回复各按「同一会话从头到尾只做一次」去重，不会重复发）
             last_mine = max([m["i"] for m in msgs if m.get("self")], default=-1)
             tail = [m for m in msgs if m.get("friend") and m["i"] > last_mine]
             # 对方真正发来的文字消息（推广卡片没有 .text-content，不算）
@@ -507,24 +519,24 @@ def process_boss(recs: list[dict], submit: bool, only_jobs: set[str], state: dic
                 continue
             req_msgs = [m for m in any_msgs if is_resume_request(m.get("text") or "")]
             sig = _sig(tail)
-            resume_sig = _sig(req_msgs) if req_msgs else ""
             key = f"boss:{rec.get('job_id')}"
             last_text = (any_msgs[-1].get("text") or "")[:200]
             base = {
                 "ts": datetime.now().isoformat(timespec="seconds"), "platform": "boss", "key": key,
                 "job_id": rec.get("job_id"), "title": rec.get("title"), "company": rec.get("company"),
                 "hr": cv.get("name"), "conversation": cv.get("company") or cv.get("name"),
-                "request_text": last_text, "sig": sig, "resume_sig": resume_sig,
+                "request_text": last_text, "sig": sig, "is_request": bool(req_msgs),
                 "mode": "submit" if submit else "dry_run",
             }
-            resume_done, reply_done = _check_prev(state, key, resume_sig, sig)
-            need_resume = bool(req_msgs) and not resume_done
-            need_reply = bool(reply_text) and not reply_done
+            resume_done, reply_done = _check_prev(state, key)
+            is_req = bool(req_msgs)
+            need_resume, need_reply = decide_actions(resume_done, reply_done, is_req, reply_text)
             if not need_resume and not need_reply:
-                print(f"[resume][BOSS直聘] {rec.get('title')}｜{rec.get('company')}：对方消息已处理过，跳过（{last_text[:40]}）")
+                why = "简历已投递过（只投一次）" if is_req else ("自动回复已发过（只回一次）" if reply_done else "无需处理")
+                print(f"[resume][BOSS直聘] {rec.get('title')}｜{rec.get('company')}：{why} → 跳过（{last_text[:40]}）")
                 continue
             res = _process_actions(
-                base, state, submit, need_resume, bool(req_msgs), need_reply,
+                base, state, submit, need_resume, is_req, need_reply,
                 lambda: boss_send_resume(c), lambda t: boss_send_text(c, t), reply_text,
             )
             results.append(res)
@@ -757,24 +769,24 @@ def process_liepin(recs: list[dict], submit: bool, only_jobs: set[str], state: d
                 continue
             req_msgs = [m for m in any_msgs if is_resume_request(m.get("text") or "")]
             sig = _sig(tail)
-            resume_sig = _sig(req_msgs) if req_msgs else ""
             key = f"liepin:{rec.get('job_id')}"
             last_text = (any_msgs[-1].get("text") or "")[:200]
             base = {
                 "ts": datetime.now().isoformat(timespec="seconds"), "platform": "liepin", "key": key,
                 "job_id": rec.get("job_id"), "title": rec.get("title"), "company": rec.get("company"),
                 "hr": ct.get("name"), "conversation": ct.get("sub") or ct.get("name"),
-                "request_text": last_text, "sig": sig, "resume_sig": resume_sig,
+                "request_text": last_text, "sig": sig, "is_request": bool(req_msgs),
                 "mode": "submit" if submit else "dry_run",
             }
-            resume_done, reply_done = _check_prev(state, key, resume_sig, sig)
-            need_resume = bool(req_msgs) and not resume_done
-            need_reply = bool(reply_text) and not reply_done
+            resume_done, reply_done = _check_prev(state, key)
+            is_req = bool(req_msgs)
+            need_resume, need_reply = decide_actions(resume_done, reply_done, is_req, reply_text)
             if not need_resume and not need_reply:
-                print(f"[resume][猎聘] {rec.get('title')}｜{rec.get('company')}：对方消息已处理过，跳过（{last_text[:40]}）")
+                why = "简历已投递过（只投一次）" if is_req else ("自动回复已发过（只回一次）" if reply_done else "无需处理")
+                print(f"[resume][猎聘] {rec.get('title')}｜{rec.get('company')}：{why} → 跳过（{last_text[:40]}）")
                 continue
             res = _process_actions(
-                base, state, submit, need_resume, bool(req_msgs), need_reply,
+                base, state, submit, need_resume, is_req, need_reply,
                 lambda: liepin_send_resume(c), lambda t: liepin_send_text(c, t), reply_text,
             )
             results.append(res)
@@ -1052,22 +1064,21 @@ def process_zhaopin(recs: list[dict], submit: bool, only_jobs: set[str], state: 
             req_idx = card_reqs[-1]["i"] if card_reqs else None
             req_text = (card_reqs[-1].get("reqText") if card_reqs else (text_reqs[-1].get("text") if text_reqs else any_msgs[-1].get("text"))) or ""
             sig = _sig(tail)
-            req_list = card_reqs + text_reqs
-            resume_sig = _sig(req_list) if req_list else ""
             key = f"zhaopin:{rec.get('job_id')}"
             base = {
                 "ts": datetime.now().isoformat(timespec="seconds"), "platform": "zhaopin", "key": key,
                 "job_id": rec.get("job_id"), "title": rec.get("title"), "company": rec.get("company"),
                 "hr": sv.get("name"), "conversation": sv.get("company") or sv.get("name"),
                 "request_text": req_text[:200], "request_type": "card" if card_reqs else "text",
-                "sig": sig, "resume_sig": resume_sig, "mode": "submit" if submit else "dry_run",
+                "sig": sig, "is_request": bool(card_reqs or text_reqs),
+                "mode": "submit" if submit else "dry_run",
             }
             has_resume = bool(card_reqs or text_reqs)
-            resume_done, reply_done = _check_prev(state, key, resume_sig, sig)
-            need_resume = has_resume and not resume_done
-            need_reply = bool(reply_text) and not reply_done
+            resume_done, reply_done = _check_prev(state, key)
+            need_resume, need_reply = decide_actions(resume_done, reply_done, has_resume, reply_text)
             if not need_resume and not need_reply:
-                print(f"[resume][智联招聘] {rec.get('title')}｜{rec.get('company')}：对方消息已处理过，跳过（{req_text[:40]}）")
+                why = "简历已投递过（只投一次）" if has_resume else ("自动回复已发过（只回一次）" if reply_done else "无需处理")
+                print(f"[resume][智联招聘] {rec.get('title')}｜{rec.get('company')}：{why} → 跳过（{req_text[:40]}）")
                 continue
             res = _process_actions(
                 base, state, submit, need_resume, has_resume, need_reply,
@@ -1098,11 +1109,29 @@ def _mark_applied_field(key: str, **fields) -> None:
 
 # ================================================================ 入口
 
+MAX_COMM_AGE_DAYS = 14  # 超过 14 天前沟通（投递）的岗位：不再检查对方是否回复
+
+
+def _comm_days_ago(rec: dict, now: datetime | None = None) -> float | None:
+    """距「沟通（投递）时间」submitted_at 过去了多少天；没有/解析失败返回 None。"""
+    s = (rec.get("submitted_at") or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s)
+    except Exception:  # noqa: BLE001
+        return None
+    now = now or datetime.now()
+    return (now - dt).total_seconds() / 86400.0
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="对方发来消息 → 自动回复；索要简历 → 同时发送简历")
+    parser = argparse.ArgumentParser(description="对方索要简历 → 发简历（每岗位一次）；对方单纯聊天 → 回复自动回复语（每岗位一次）")
     parser.add_argument("--submit", action="store_true", help="真正发送；不加则只演练（检测+打印）")
     parser.add_argument("--platform", action="append", default=None, help="只处理指定平台: liepin boss zhaopin（可重复）")
     parser.add_argument("--job", action="append", default=None, help="只处理指定 job_id（可重复）")
+    parser.add_argument("--days", type=int, default=MAX_COMM_AGE_DAYS,
+                        help="只检查最近 N 天内沟通（投递）的岗位（默认 14；0 表示不限）")
     args = parser.parse_args()
 
     platforms = args.platform or list(DEFAULT_PLATFORMS)
@@ -1112,12 +1141,20 @@ def main() -> int:
     apps = core.load_applications()
     applied = apps.get("applied") or {}
     by_platform: dict[str, list[dict]] = {}
+    skipped_old = 0
     for key, rec in applied.items():
         if isinstance(rec, dict) and rec.get("status") == "submitted":
+            if args.days and args.days > 0:
+                age = _comm_days_ago(rec)
+                if age is not None and age > args.days:
+                    skipped_old += 1
+                    continue
             pf = key.split(":", 1)[0]
             r = dict(rec)
             r["job_id"] = rec.get("job_id") or key.split(":", 1)[-1]
             by_platform.setdefault(pf, []).append(r)
+    if skipped_old:
+        print(f"[resume] 已跳过 {skipped_old} 个超过 {args.days} 天前沟通的岗位（不再检查对方是否回复）")
 
     state = load_state()
     all_results: list[dict] = []
