@@ -66,14 +66,15 @@ $py = ".venv\Scripts\python.exe"
 
 - **时机**：上一次投递任务做完之后、本次任务刚开始执行时（`auto_run.py` 的第 0.5 步自动调用；手动执行 SKILL 也先做这一步）。`<key>` = liepin / boss / zhaopin / job51。
 - **范围**：`data/applications.json` 里已投递（status=submitted）的岗位 → 各平台「我的沟通 / 消息 / 聊天」里对应的会话（= 已沟通过的岗位）。
-- **规则**：只看「对方在我方/系统最后一条消息之后」的留言：
+- **规则**：只看「对方在我方最后一条消息之后」的留言：
   - **对方只要发来新消息 → 自动回复**（`config.json → apply.auto_reply`：`text` 正文 + 填了 `github_url` 才追加 `github_text` 里的 GitHub 链接句；`enabled=false` 关闭）
   - **若在索要简历**（文字如「方便发一份你的简历吗」/「发一下简历」，或智联「我想要一份你的简历，你是否同意？」卡片）→ **同时自动把简历发过去**（用户已授权）
   - BOSS直聘：聊天页 `#chat-input`（contenteditable，Enter/发送按钮）；「发简历」→ 确认弹窗「确定」（需对方回复后才可用）
   - 猎聘：「我的沟通」→ 会话窗 `textarea.im-ui-textarea`；「发简历」→「选择附件简历」弹窗「立即投递」
   - 智联招聘：IM 会话页 `textarea.im-sender__input`；文字索要 → 输入框上方「发简历」→ 选择简历弹窗「发送」；索要卡片 →「同意 / 发附件」→（如有）「确定」
   - 前程无忧：网页端没有文字聊天入口，跳过
-- **去重**：`data/resume_requests.json` 的 `handled`（简历已发）/ `replied`（自动回复已发），按 平台:job_id + 留言签名；发送成功后 `applications.json` 对应记录写 `resume_sent_at` / `auto_reply_at`。
+- **去重**：`data/resume_requests.json` 的 `handled`（简历已发，按索要留言签名 `resume_sig`，同一条索要只发一次）/ `replied`（自动回复已发，按整段对方留言签名，对方每段新留言回复一次）；发送成功后 `applications.json` 对应记录写 `resume_sent_at` / `auto_reply_at`。
+- **实现坑**：BOSS 发简历后会在对话里追加 `item-system` 消息（「附件简历请求已发送」→「简历.pdf | 点击预览附件简历」→「对方已同意，您的附件简历已发送给对方」）——不把它当边界，靠 `handled`/`replied` 两个签名分别去重。
 - **汇报**：哪些会话发了自动回复、哪些发了简历（平台/岗位/公司/HR/对方原文/结果），没发出的原因。
 
 ### 第 1 步：刷新用户画像（规则随简历/期望职位自动变化）

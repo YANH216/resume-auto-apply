@@ -54,15 +54,15 @@
 
 ## 聊天 / 对方消息自动处理（`send_resumes.py`）
 
-每次投递任务开始时运行：只检查 `applications.json` 里 status=submitted 的已投递岗位对应会话；只看「对方在我方/系统最后一条消息之后」的留言：
+每次投递任务开始时运行：只检查 `applications.json` 里 status=submitted 的已投递岗位对应会话；只看「对方在我方最后一条消息之后」的留言：
 - **任何新消息 → 自动回复**（文案 `config.json → apply.auto_reply.text` + 填了 `github_url` 时的 `github_text`）
 - **索要简历（文字或智联索要卡片）→ 同时自动发简历**
-同一个 key + 留言签名在 `data/resume_requests.json`（`handled`=简历、`replied`=自动回复、`log`）去重。默认演练，`--submit` 才发送。
+去重：`data/resume_requests.json`（`handled`=简历已发，按索要留言签名 `resume_sig`；`replied`=自动回复已发，按整段对方留言签名 `sig`；`log`）。默认演练，`--submit` 才发送。
 
 ### BOSS直聘
 - 聊天页 `https://www.zhipin.com/web/geek/chat`；左侧会话列表 `.user-list li`（`.name-box > span` = 姓名/公司/角色，`.last-msg-text`，`.message-status` 有值 = 最后一条是我方发的 [送达]/[已读]，`.notice-badge` 未读）
 - 打开会话：对该 li 真实鼠标点击（`li.click()` 无效）；会话岗位 `.chat-position-content`；消息 `.chat-record .message-item.item-myself / .item-friend / .item-system`，文本 `.text-content`（推广卡片无 `.text-content`，不算对方消息）、`data-mid`
-- 边界：`item-myself` 或 `item-system` 之后才算对方的新消息（发简历成功会产生 system：「附件简历请求已发送」→「简历.pdf | 点击预览附件简历」→「对方已同意，您的附件简历已发送给对方」）
+- 边界：`item-myself`（我方消息）之后才算对方的新消息。发简历成功会追加 system：「附件简历请求已发送」→「简历.pdf | 点击预览附件简历」→「对方已同意，您的附件简历已发送给对方」——**不算边界**：简历去重按索要留言签名（同一条索要只发一次）、自动回复去重按整段对方留言签名（每段新留言回复一次）→ 发过简历但还没发自动回复时会补发自动回复，之后也不会重复发简历
 - **自动回复**：输入框 `#chat-input`（`div.chat-input[contenteditable=true]`）聚焦选中 → `Input.insertText` → Enter 发送（兜底点 `button.btn-send`「发送」）
 - 发简历：工具栏 `.toolbar-btn`（文本「发简历」）。未满足条件时 class 含 `unable` + aria-label「求简历：双方回复后可用」；可用时点击 → 弹 `.panel-resume`（「确定向 Boss 发送简历吗？」）→ 点 `.btn-sure-v2`「确定」→ 对话里出现新 system 消息（校验要认 system，不是只有 item-myself）。若弹 `.upload-resume-dialog` = 账号没有附件简历。
 

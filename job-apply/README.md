@@ -81,9 +81,9 @@ $py = ".venv\Scripts\python.exe"
 
 - **时机**：每次投递任务开始时（`auto_run.py` 第 0.5 步；SKILL 手动执行也同样先做）。处理的是「上一轮投递之后」对方发来的留言。
 - **范围**：`data/applications.json` 里 status=submitted 的已投递岗位（= 已沟通过的岗位）对应的平台会话。
-- **判定**：只看「对方在我方/系统最后一条消息之后」的留言（BOSS 的 `item-system` 如「对方已同意，您的附件简历已发送给对方」也算边界）：
-  - **任何新消息 → 自动回复**：文案 `config.json → apply.auto_reply`：`text` 是正文；`github_url` 填了之后自动在末尾追加 `github_text`（`{url}` 替换为链接）；`enabled=false` 可关闭。
-  - **索要简历 → 同时发简历**：文字命中（发/给/提供/传 + 简历、简历 + 发/看看、求/方便/需要 + 简历 等，带「不用发/简历不合适/已收到」等否定排除）；智联的「我想要一份你的简历，你是否同意？」卡片也算。
+- **判定**：只看「对方在我方最后一条消息之后」的留言：
+  - **任何新消息 → 自动回复**：文案 `config.json → apply.auto_reply`：`text` 是正文；`github_url` 填了之后自动在末尾追加 `github_text`（`{url}` 替换为链接）；`enabled=false` 可关闭。按「对方这段留言整体」的签名去重（对方每发来一段新留言就回复一次）。
+  - **索要简历 → 同时发简历**：文字命中（发/给/提供/传 + 简历、简历 + 发/看看、求/方便/需要 + 简历 等，带「不用发/简历不合适/已收到」等否定排除）；智联的「我想要一份你的简历，你是否同意？」卡片也算。按「索要留言」的签名去重（同一条索要只发一次）；BOSS 发简历后的 system 消息（「对方已同意，您的附件简历已发送给对方」）不算边界，所以发过简历还没发自动回复时会补发自动回复，之后也不会重复发简历。
 - **发送**：自动回复 = BOSS `#chat-input`(Enter/发送)｜猎聘 `textarea.im-ui-textarea` + 发送按钮｜智联 `textarea.im-sender__input` + `im-sender__send-btn`；简历 = BOSS「发简历 → 确定」；猎聘「发简历 → 立即投递」；智联「同意/发附件」或「发简历 → 选择简历 → 发送」；前程无忧无文字聊天跳过。
 - **去重**：`data/resume_requests.json`（`handled`=简历已发、`replied`=自动回复已发，按 `平台:job_id` + 留言签名；`log` 记录每次检测/发送）；发送成功后在 `applications.json` 写 `resume_sent_at` / `auto_reply_at`。
 - 默认演练（只检测），`--submit` 才真正发送；`--platform` / `--job` 过滤。

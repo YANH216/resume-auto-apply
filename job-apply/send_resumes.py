@@ -116,12 +116,16 @@ def build_auto_reply(cfg: dict | None = None) -> str:
 
 # ---------------------------------------------------------------- 去重 + 动作执行
 
-def _check_prev(state: dict, key: str, sig: str) -> tuple[bool, bool]:
-    """返回 (resume_done, reply_done)：同一段对方留言的简历/自动回复是否已经成功处理过。"""
+def _check_prev(state: dict, key: str, resume_sig: str, reply_sig: str) -> tuple[bool, bool]:
+    """返回 (resume_done, reply_done)。
+
+    - 简历：按「索要留言」的签名（resume_sig）去重——同一条索要只发一次；对方之后再说别的不会再重复发简历
+    - 自动回复：按「对方这段留言整体」的签名（reply_sig）去重——对方每发来一段新留言就回复一次
+    """
     h = (state.get("handled") or {}).get(key)
     r = (state.get("replied") or {}).get(key)
-    resume_done = bool(h and h.get("sig") == sig and str(h.get("status", "")).startswith("sent"))
-    reply_done = bool(r and r.get("sig") == sig and str(r.get("status", "")).startswith("sent"))
+    resume_done = bool(resume_sig and h and h.get("sig") == resume_sig and str(h.get("status", "")).startswith("sent"))
+    reply_done = bool(r and r.get("sig") == reply_sig and str(r.get("status", "")).startswith("sent"))
     return resume_done, reply_done
 
 
@@ -151,6 +155,7 @@ def _process_actions(base: dict, state: dict, submit: bool,
                      send_resume_fn, send_text_fn, reply_text: str) -> dict:
     """演练/真实执行一组动作（发简历 + 自动回复），写状态和日志，返回记录。"""
     key, sig, ts = base["key"], base["sig"], base["ts"]
+    resume_sig = base.get("resume_sig") or sig
     acts: dict = {
         "resume": ({"status": "dry_run_ready"} if not submit else {"status": "pending"}) if need_resume
         else {"status": "already_handled" if has_resume else "not_needed"},
@@ -165,7 +170,7 @@ def _process_actions(base: dict, state: dict, submit: bool,
         status, detail = send_resume_fn()
         acts["resume"] = {"status": status, "detail": detail}
         if str(status).startswith("sent"):
-            state["handled"][key] = {"sig": sig, "at": ts, "status": status,
+            state["handled"][key] = {"sig": resume_sig, "at": ts, "status": status,
                                      "text": (base.get("request_text") or "")[:120]}
             _mark_applied_field(key, resume_sent_at=ts, resume_sent_to_request=True)
     if acts["reply"]["status"] == "pending":
@@ -492,8 +497,9 @@ def process_boss(recs: list[dict], submit: bool, only_jobs: set[str], state: dic
             if not rec or (only_jobs and str(rec.get("job_id")) not in only_jobs):
                 continue
             msgs = c.js(BOSS_MSG_JS) or []
-            # 边界 = 我方消息或系统消息（如「对方已同意，您的附件简历已发送给对方」）之后
-            last_mine = max([m["i"] for m in msgs if m.get("self") or m.get("system")], default=-1)
+            # 边界 = 我方最后一条消息之后（系统消息如「对方已同意，您的附件简历已发送给对方」不算边界，
+            # 这样「发过简历但还没发自动回复」时会继续补发自动回复；简历按索要留言签名去重不会重复发）
+            last_mine = max([m["i"] for m in msgs if m.get("self")], default=-1)
             tail = [m for m in msgs if m.get("friend") and m["i"] > last_mine]
             # 对方真正发来的文字消息（推广卡片没有 .text-content，不算）
             any_msgs = [m for m in tail if (m.get("text") or "").strip()]
@@ -501,15 +507,17 @@ def process_boss(recs: list[dict], submit: bool, only_jobs: set[str], state: dic
                 continue
             req_msgs = [m for m in any_msgs if is_resume_request(m.get("text") or "")]
             sig = _sig(tail)
+            resume_sig = _sig(req_msgs) if req_msgs else ""
             key = f"boss:{rec.get('job_id')}"
             last_text = (any_msgs[-1].get("text") or "")[:200]
             base = {
                 "ts": datetime.now().isoformat(timespec="seconds"), "platform": "boss", "key": key,
                 "job_id": rec.get("job_id"), "title": rec.get("title"), "company": rec.get("company"),
                 "hr": cv.get("name"), "conversation": cv.get("company") or cv.get("name"),
-                "request_text": last_text, "sig": sig, "mode": "submit" if submit else "dry_run",
+                "request_text": last_text, "sig": sig, "resume_sig": resume_sig,
+                "mode": "submit" if submit else "dry_run",
             }
-            resume_done, reply_done = _check_prev(state, key, sig)
+            resume_done, reply_done = _check_prev(state, key, resume_sig, sig)
             need_resume = bool(req_msgs) and not resume_done
             need_reply = bool(reply_text) and not reply_done
             if not need_resume and not need_reply:
@@ -749,15 +757,17 @@ def process_liepin(recs: list[dict], submit: bool, only_jobs: set[str], state: d
                 continue
             req_msgs = [m for m in any_msgs if is_resume_request(m.get("text") or "")]
             sig = _sig(tail)
+            resume_sig = _sig(req_msgs) if req_msgs else ""
             key = f"liepin:{rec.get('job_id')}"
             last_text = (any_msgs[-1].get("text") or "")[:200]
             base = {
                 "ts": datetime.now().isoformat(timespec="seconds"), "platform": "liepin", "key": key,
                 "job_id": rec.get("job_id"), "title": rec.get("title"), "company": rec.get("company"),
                 "hr": ct.get("name"), "conversation": ct.get("sub") or ct.get("name"),
-                "request_text": last_text, "sig": sig, "mode": "submit" if submit else "dry_run",
+                "request_text": last_text, "sig": sig, "resume_sig": resume_sig,
+                "mode": "submit" if submit else "dry_run",
             }
-            resume_done, reply_done = _check_prev(state, key, sig)
+            resume_done, reply_done = _check_prev(state, key, resume_sig, sig)
             need_resume = bool(req_msgs) and not resume_done
             need_reply = bool(reply_text) and not reply_done
             if not need_resume and not need_reply:
@@ -1042,16 +1052,18 @@ def process_zhaopin(recs: list[dict], submit: bool, only_jobs: set[str], state: 
             req_idx = card_reqs[-1]["i"] if card_reqs else None
             req_text = (card_reqs[-1].get("reqText") if card_reqs else (text_reqs[-1].get("text") if text_reqs else any_msgs[-1].get("text"))) or ""
             sig = _sig(tail)
+            req_list = card_reqs + text_reqs
+            resume_sig = _sig(req_list) if req_list else ""
             key = f"zhaopin:{rec.get('job_id')}"
             base = {
                 "ts": datetime.now().isoformat(timespec="seconds"), "platform": "zhaopin", "key": key,
                 "job_id": rec.get("job_id"), "title": rec.get("title"), "company": rec.get("company"),
                 "hr": sv.get("name"), "conversation": sv.get("company") or sv.get("name"),
                 "request_text": req_text[:200], "request_type": "card" if card_reqs else "text",
-                "sig": sig, "mode": "submit" if submit else "dry_run",
+                "sig": sig, "resume_sig": resume_sig, "mode": "submit" if submit else "dry_run",
             }
             has_resume = bool(card_reqs or text_reqs)
-            resume_done, reply_done = _check_prev(state, key, sig)
+            resume_done, reply_done = _check_prev(state, key, resume_sig, sig)
             need_resume = has_resume and not resume_done
             need_reply = bool(reply_text) and not reply_done
             if not need_resume and not need_reply:
