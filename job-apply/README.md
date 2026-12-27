@@ -1,0 +1,136 @@
+# 自动投简历助手（job-apply）
+
+用本机 Chrome（常驻共享窗口）+ 轻量 CDP 驱动你自己已登录的 **猎聘 / BOSS直聘 / 智联招聘 / 前程无忧** 四个账号，按规则筛选后自动投递。
+纯本地脚本，不调用大模型，不消耗 DeepSeek 余额。
+
+## 铁律
+
+1. **隐私红线**：个人信息（简历/姓名/电话/邮箱/cookie）只能在上述**四个招聘网站**内流转，绝不发往任何第三方服务/API。
+2. **不碰密码**：只复用你手动扫码登录后的浏览器资料（`profiles/liepin/` 是共享窗口的资料目录），脚本里没有密码。
+3. **真人节奏**：每天有上限、每次间隔随机；遇到验证码——智联/猎聘/BOSS 停下交给人工；前程无忧滑块按用户授权由脚本用鼠标拖动通过。
+4. **不伪装指纹、不换 IP、不硬闯**。
+
+## 为什么不用 Playwright 直接启动
+
+猎聘等站点检测自动化浏览器（`navigator.webdriver`、调试域）会把页面清成 `about:blank`。
+所以用**普通方式启动 Chrome**（`--remote-debugging-port=9333` + `profiles/liepin/`），原生 CDP WebSocket 发
+导航 / 读 DOM / JS / 真实鼠标点击 / 拖动 / 文字输入；不启用会被检测的 Runtime 等调试域。
+**一个 Chrome 进程、四个平台各一个独立窗口**（`start.py` 调 `core.tile_platform_windows()` 用 CDP `Browser.setWindowBounds` 把四个窗口在屏幕上 2×2 平铺：左上猎聘 / 右上 BOSS直聘 / 左下智联招聘 / 右下前程无忧，方便同屏展示）；窗口常驻；`core.Chrome(platform, start_url)` 按域名找到对应标签页，没有就新开一个。四个窗口共享同一个资料目录与登录态。
+
+## 文件
+
+| 文件 | 作用 |
+|---|---|
+| `core.py` | 常驻 Chrome + 轻量 CDP（导航、JS、截图、真实鼠标点击/拖动、投递记录读写） |
+| `platforms.py` | 四平台登录页/首页/登录检测配置 |
+| `login.py` / `check_login.py` / `open_logins.py` | 扫码登录 / 验证登录态 / 一次打开多个平台登录页 |
+| `rules.py` | 筛选规则：外包/驻场/派遣、招转培骗简历、僵尸岗、学历、**工厂/工业管理系统类排除**、薪资（按期望职位城市底线 + 必须 13 薪及以上）、简历匹配 `resume_fit`、相关度打分 |
+| `config.json` | 关键词、城市码、规则阈值、`expectations`（期望职位薪资）、`apply.ai_note`（AI 投递说明文案） |
+| `search.py` / `apply.py` | **猎聘** 搜索 / 投递 |
+| `boss_search.py` / `boss_apply.py` | **BOSS直聘** 搜索 / 投递 |
+| `zhaopin_search.py` / `zhaopin_apply.py` | **智联招聘** 搜索 / 投递 |
+| `job51_search.py` / `job51_apply.py` | **前程无忧** 搜索 / 投递 |
+| `send_resumes.py` | **对方消息自动处理**（对方发来消息 → 自动回复 `config.json → apply.auto_reply`；索要简历 → 同时发简历；猎聘/BOSS/智联；每次投递任务开始时检查上一轮投递后的会话；`--platform` / `--job` / `--submit`） |
+| `recon.py` / `diag.py` | 页面侦察 / 诊断 |
+| `data/` | `jobs_*.json`、`candidates_*.md`、`applications.json`（投递记录）、`screenshots/` |
+| `profiles/liepin/` | 共享 Chrome 的资料目录（含四个平台登录态；勿分享） |
+
+## 用法
+
+```powershell
+cd E:\workspace\job-apply
+$py = ".venv\Scripts\python.exe"
+
+# 登录（首次）：Chrome 窗口里手动扫码
+& $py -X utf8 login.py liepin      # 或 boss / zhaopin / job51
+& $py -X utf8 open_logins.py       # 一次打开 BOSS/智联/前程无忧 登录页
+
+# 搜索 + 筛选（每个平台）
+& $py -X utf8 search.py            # 猎聘 → data/jobs.json
+& $py -X utf8 boss_search.py       # BOSS → data/jobs_boss.json
+& $py -X utf8 zhaopin_search.py    # 智联 → data/jobs_zhaopin.json
+& $py -X utf8 job51_search.py      # 前程无忧 → data/jobs_job51.json
+
+# 对方发来消息 → 自动回复；索要简历 → 同时发简历（默认演练；--submit 才真正发送；--platform liepin|boss|zhaopin；--job <id>）
+& $py -X utf8 send_resumes.py                                   # 演练：只检测
+& $py -X utf8 send_resumes.py --platform boss --submit          # 真实发送（BOSS直聘）
+
+# 投递（默认演练，不点投递按钮；加 --submit 才真实投递；--limit N；--job <id>）
+& $py -X utf8 apply.py        --limit 3 --submit
+& $py -X utf8 boss_apply.py   --limit 2 --submit
+& $py -X utf8 zhaopin_apply.py --limit 2 --submit
+& $py -X utf8 job51_apply.py  --limit 2 --submit
+
+# 猎聘演练会点「聊一聊」，该岗位按钮会变成「继续聊」，正式投递时会被当作 contacted_before 跳过；
+# 用 --resume-contacted 让「继续聊」的岗位继续走完发说明 + 发简历 + 立即投递：
+& $py -X utf8 apply.py --job 81361541 --submit --resume-contacted
+```
+
+## 四平台投递链路
+
+- **猎聘**：详情页「聊一聊」→ 对话窗发 AI 投递说明 →「发简历」→「选择附件简历」弹窗点「立即投递」→ 核对「我的投递」页。
+- **BOSS直聘**：详情页「立即沟通」（自动发默认问候）→ 对话窗发 AI 投递说明（Enter 发送）→ 按钮变「继续沟通」即成功。
+  「发简历」按钮 BOSS 限制“双方回复后可用”，所以投递=立即沟通+AI说明。
+  搜索页薪资是加密字体读不出，只能详情页读；列表页无发布时间（详情页有「页面更新时间」）。
+- **智联招聘**：详情页「立即投递」→ 选择简历弹窗「立即申请」→ 成功提示「已向对方发送简历和打招呼语」→ IM 会话页发 AI 投递说明 → 核对按钮变「已投递」。
+  坑：新手引导遮罩 `im-message-entry-guide__mask` 会盖住按钮（点击前移除）；窗口窄时按钮可能在视口外（点击前 `scrollIntoView`）。
+- **前程无忧**：详情页右上「立即投递」→ 选择简历弹窗「立即申请」→ 核对；网页端无文字聊天（只有微信扫码沟通），**AI 说明发不了**。
+  风控：连开约 6 个详情页会弹阿里云滑块「访问验证」→ `job51_apply.py` 会检测并用鼠标拖动滑块通过（`core.mouse_drag`），不行再等人工。
+
+## 对方消息自动处理（`send_resumes.py`）
+
+- **时机**：每次投递任务开始时（`auto_run.py` 第 0.5 步；SKILL 手动执行也同样先做）。处理的是「上一轮投递之后」对方发来的留言。
+- **范围**：`data/applications.json` 里 status=submitted 的已投递岗位（= 已沟通过的岗位）对应的平台会话。
+- **判定**：只看「对方在我方/系统最后一条消息之后」的留言（BOSS 的 `item-system` 如「对方已同意，您的附件简历已发送给对方」也算边界）：
+  - **任何新消息 → 自动回复**：文案 `config.json → apply.auto_reply`：`text` 是正文；`github_url` 填了之后自动在末尾追加 `github_text`（`{url}` 替换为链接）；`enabled=false` 可关闭。
+  - **索要简历 → 同时发简历**：文字命中（发/给/提供/传 + 简历、简历 + 发/看看、求/方便/需要 + 简历 等，带「不用发/简历不合适/已收到」等否定排除）；智联的「我想要一份你的简历，你是否同意？」卡片也算。
+- **发送**：自动回复 = BOSS `#chat-input`(Enter/发送)｜猎聘 `textarea.im-ui-textarea` + 发送按钮｜智联 `textarea.im-sender__input` + `im-sender__send-btn`；简历 = BOSS「发简历 → 确定」；猎聘「发简历 → 立即投递」；智联「同意/发附件」或「发简历 → 选择简历 → 发送」；前程无忧无文字聊天跳过。
+- **去重**：`data/resume_requests.json`（`handled`=简历已发、`replied`=自动回复已发，按 `平台:job_id` + 留言签名；`log` 记录每次检测/发送）；发送成功后在 `applications.json` 写 `resume_sent_at` / `auto_reply_at`。
+- 默认演练（只检测），`--submit` 才真正发送；`--platform` / `--job` 过滤。
+
+## 城市码
+
+| 平台 | 杭州 | 南京 | 海口 | 备注 |
+|---|---|---|---|---|
+| 猎聘 | 070020 | 060020 | 130（海南全省） | 翻页 `&page=N` |
+| BOSS直聘 | 101210100 | 101190100 | 101310100 | 三亚 101310200 |
+| 智联招聘 | 653 | 635 | 799 | 滚动加载；海南省级 550 |
+| 前程无忧 | 080200 | 070200 | 100200 | `we.51job.com/pc/search?...&sortType=1`（最新优先） |
+
+## 筛选偏好（已固化在 config.json / rules.py）
+
+- 城市：杭州、南京、海口；接受猎头岗；严格排除外包/驻场/OD/派遣/外包公司名单。
+- **薪资**：按期望职位——杭州 ≥13K、南京 ≥12K、海口/海南 ≥12K；**必须标注 13 薪及以上**（14/15/16 薪也算）。
+- **工厂/工业管理系统类直接排除**：WMS/WCS/MES/MOM/PLM/ERP/SRM/SCADA/PLC/EMS、工控、工业自动化、工厂、车间、产线、仓储、制造执行、生产管理、设备管理、工业互联网，及工业自动化/电气机械/仪器仪表/整车制造/汽车制造/原材料/化工/冶金等行业。
+- **简历匹配**：JD 至少命中 2 个简历技能词（React/Vue/TS/Taro 小程序/React Native/鸿蒙 ArkTS/ECharts/Prompt/大模型等）；JD 额外要求 Python/Java/数据库/微服务**不影响**。
+- **排序**：候选按岗位新旧排序（新发布优先；智联/前程无忧用卡片发布时间，BOSS 列表无时间暂按相关度）。
+- 投递前需过详情页复核（薪资/13薪/时间/活跃度/JD/简历匹配）；已投递自动去重。
+- `AI 说明`：猎聘/智联/BOSS 会发 `config.json → apply.ai_note` 文案；前程无忧发不了。
+
+## SKILL 与自动化
+
+- **SKILL**：`~/.claude/skills/resume-auto-apply/SKILL.md`（含 `references/platforms.md`、`references/rules.md`）。说“自动投简历”即可触发：`start.py` 打开四个平台并引导登录 + 四窗口 2×2 平铺（已登录直接继续）→ 第 0.5 步 `send_resumes.py`（对方新消息自动回复 / 索要简历发简历）→ `profile.py --refresh` 刷新用户画像（**在线简历 + 期望职位**，规则自动随简历变化）→ 四平台搜索/演练/投递（**每个招聘平台一个子代理并行执行**）。若出现 `[SKILL_UPDATE_NEEDED]` 说明平台改版或策略变化，需要按 `references/platforms.md` 更新选择器/流程。
+- **自动化（Windows 计划任务）**：任务名 `JobApplyAutoTwiceDaily`，每周一~周五 **10:00 与 15:00** 运行 `.venv\Scripts\pythonw.exe -X utf8 auto_run.py`（工作目录本目录；`register_task.py` 注册）。
+  - `auto_run.py`：中国工作日判断（`chinese_calendar`，法定节假日/调休；非工作日跳过）→ `start.py` 检查登录并四平台窗口 2×2 平铺（未登录的平台本次跳过并记日志）→ **第 0.5 步 `send_resumes.py --platform <key> --submit`（每平台一个独立子任务：处理上一轮投递后对方的留言——有新消息就自动回复，索要简历就同时发简历）** → `profile.py --refresh` → 四平台各自 `*_search.py` + `*_apply.py --limit 5 --submit` → `sync_outcomes.py` → `self_eval.py`。
+  - **平台子代理**：在 Claude Code 里执行投递任务时（SKILL 标准流程），主代理为 4 个平台各启动一个子代理（Agent 工具，并行）分别负责该平台的 `send_resumes.py --platform <key>` → 搜索 → 演练/投递，主代理只做登录、画像、汇总确认和复盘（详见 SKILL.md 的「平台子代理」）。定时任务没有 Claude 子代理，由脚本按平台逐个以独立子进程执行同样的链路。
+  - 日志 `data/auto_runs/YYYY-MM-DD.log`、状态 `data/auto_status.json`、改版预警 `data/skill_health.json`。
+  - 演练：`python auto_run.py --dry-run --limit 1 --force --platforms liepin`；停用：`Unregister-ScheduledTask -TaskName JobApplyAutoTwiceDaily`。
+
+## 自我评价与概率校准（投递复盘 & 持续优化指标）
+
+- `sync_outcomes.py`：同步四平台真实投递状态 → `data/self_eval/outcomes.json`（归一化 state：interview / viewed / rejected / submitted）
+  - 猎聘 `c.liepin.com/job/record/apply`；智联 `i.zhaopin.com/schedule`；前程无忧 `i.51job.com/userset/my_apply.php`；BOSS直聘 `zhipin.com/web/geek/chat`（按公司匹配会话，[已读]/[送达]/对方回复关键词）
+- `self_eval.py`：每次投递后生成量化报告 → `data/self_eval/latest.md`、`report_*.md`、`history.json`、`learning.json`、`weights.json`。
+  - **简历匹配度** 0-100（JD 命中简历技能词数 / 6）
+  - **面试邀约概率估算** 0-100（简历匹配 40% + HR活跃 15% + 新鲜度 10% + 薪资期望 10% + 经验 10% + 学历 5% + 直招/猎头 5% + 详情质量 5%，×0.55、封顶 70）
+  - **校准**：用成熟样本（有面试邀约/被查看/不合适 或 投递满 3 天）的观测邀约率与模型预测均值做贝叶斯平滑（先验 20）→ 校准系数 `scale`(0.6~1.4)，最终概率 = 原始分 × scale
+  - 与上一次运行的趋势对比、逐岗状态/依据、优化建议
+- `auto_run.py` 每次自动任务结束依次调用 `sync_outcomes.py` → `self_eval.py --since <本次开始时间>`。
+
+## 进度
+
+- [x] 四平台登录（共享常驻 Chrome 窗口，扫码一次）
+- [x] 四平台搜索 + 筛选 + 简历匹配 + 工厂/外包/骗简历/僵尸岗规则
+- [x] 四平台投递（演练 + 真实投递）+ 去重 + 记录
+- [x] 2026-12-26 真实投递：猎聘 4、智联 1（WMS/WCS，早于工厂排除规则）、BOSS 2；前程无忧当天无符合条件岗位
+- [ ] 每日定时运行（自动 search + apply + 汇总）

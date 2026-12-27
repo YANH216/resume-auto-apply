@@ -1,0 +1,2 @@
+websocket-client>=1.9
+chinesecalendar>=1.12

@@ -1,0 +1,14 @@
+# 本地登录态 / 运行数据 / 虚拟环境 —— 不要提交
+.venv/
+venv/
+__pycache__/
+*.pyc
+profiles/
+data/
+job-apply/profiles/
+job-apply/data/
+config.json
+job-apply/config.json
+*.png
+*.log
+.gh_login.log

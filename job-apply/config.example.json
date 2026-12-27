@@ -1,0 +1,36 @@
+{
+  "platform": "liepin",
+  "resume_path": "path/to/your/resume.docx",
+  "keywords": ["前端开发", "前端工程师", "Web前端", "React", "Vue"],
+  "cities": ["060020", "070020", "130"],
+  "boss_cities": ["101210100", "101190100", "101310100"],
+  "pages_per_keyword": 1,
+  "rules": {
+    "exclude_outsourcing": true,
+    "exclude_headhunter": false,
+    "salary_min_k": 12,
+    "require_months": 13,
+    "expectations": [
+      {"city": "杭州", "salary_min_k": 13, "salary_max_k": 16},
+      {"city": "南京", "salary_min_k": 12, "salary_max_k": 15},
+      {"city": "海口", "salary_min_k": 12, "salary_max_k": 14, "aliases": ["海南", "三亚"]}
+    ],
+    "max_age_days": 60,
+    "warn_age_days": 30,
+    "inactive_warn_days": 14,
+    "high_salary_low_bar_k": 20,
+    "min_jd_chars": 60
+  },
+  "apply": {
+    "daily_limit": 15,
+    "min_delay_seconds": 20,
+    "max_delay_seconds": 45,
+    "ai_note": "【AI 投递】您好，我是<你的名字>，看到「{title}」岗位与我的经历比较匹配。这条消息和简历由我本人开发的「简历自动投递 AI」筛选并自动投递，期待与您进一步沟通～",
+    "auto_reply": {
+      "enabled": true,
+      "text": "您好，我是<你的名字>利用 AI 开发的自动投递简历助手。如果想具体了解信息，请直接电话联系我的开发者。",
+      "github_text": "本助手 Skill 已上传至 GitHub，链接：{url}",
+      "github_url": ""
+    }
+  }
+}

@@ -1,0 +1,73 @@
+# resume-auto-apply — Claude Code 自动投简历 Skill
+
+一个在本地运行的 **Claude Code Skill**：复用你本机 Chrome 里已手动登录的 **猎聘 / BOSS直聘 / 智联招聘 / 前程无忧** 账号，
+按简历与期望自动筛选岗位 → 演练确认 → 自动投递并发送「AI 投递」说明 → 自动复盘；对方发来消息自动回复，索要简历自动发简历。
+
+> 纯本地脚本 + 原生 CDP（Chrome DevTools Protocol），不接入任何第三方 API/统计/上传服务；不保存密码，只复用你扫码后的登录态。
+
+## 功能
+
+- **四平台登录检查 + 2×2 同屏展示**：`start.py` 打开四个平台（已登录直接继续，未登录自动切登录页等扫码），
+  并把四个平台分别展开成 4 个独立窗口，在屏幕上 2×2 平铺（左上猎聘 / 右上 BOSS直聘 / 左下智联招聘 / 右下前程无忧）。
+- **用户画像自动刷新**：`profile.py --refresh` 从四平台在线简历提取技能词 `resume_terms`、从期望职位读各城市薪资 `expectations` → `data/profile.json`。
+- **筛选规则**（`rules.py` / `config.json`）：意外包/驻场/OD/派遣/外包公司名单、招转培骗简历、僵尸岗、工厂/工业管理系统类岗位；
+  薪资按城市期望底线 + 必须 ≥13 薪；JD 至少命中 2 个简历技能词；候选按岗位新旧排序。
+- **演练 → 真实投递**：`*_search.py` 搜索筛选 → `*_apply.py`（默认演练不点投递，`--submit` 真投）；投递后到平台投递记录页核对；每日上限、间隔随机。
+- **对方消息自动处理**（`send_resumes.py`）：每次投递任务开始时（`auto_run.py` 第 0.5 步）检查上一轮投递后已沟通岗位的会话：
+  - 对方发来新消息 → 自动回复 `config.json → apply.auto_reply` 文案；
+  - 对方索要简历（文字或智联索要卡片）→ 同时自动发送简历（猎聘/BOSS/智联；前程无忧网页端无文字聊天跳过）。
+- **自我评价与概率校准**：`sync_outcomes.py` 同步四平台真实投递状态 → `self_eval.py` 计算简历匹配度、面试邀约概率估算并校准（`data/self_eval/`）。
+- **改版预警**：`skill_health.py` 的选择器/验证码/按钮缺失检测 → `[SKILL_UPDATE_NEEDED]`。
+- **平台子代理**：在 Claude Code 中执行时，主代理为 4 个平台各启动一个子代理并行执行对应平台的投递工作（见 `SKILL.md`「平台子代理」）。
+- **定时任务**：`auto_run.py` 可由 Windows 计划任务在工作日 10:00 / 15:00 运行（`register_task.py` 注册）。
+
+## 目录结构
+
+```
+resume-auto-apply/
+├── SKILL.md                 # Claude Code Skill 定义（触发词、铁律、标准流程、平台子代理）
+├── references/
+│   ├── platforms.md         # 四平台 DOM 选择器、投递/聊天/发简历流程、窗口平铺、改版自查
+│   └── rules.md             # 规则引擎、用户画像、配置说明
+└── job-apply/               # 本地脚本工程（Python）
+    ├── core.py / platforms.py / rules.py / skill_health.py
+    ├── start.py / profile.py / login.py / check_login.py ...
+    ├── search.py / apply.py            # 猎聘
+    ├── boss_search.py / boss_apply.py  # BOSS直聘
+    ├── zhaopin_search.py / zhaopin_apply.py  # 智联招聘
+    ├── job51_search.py / job51_apply.py      # 前程无忧
+    ├── send_resumes.py        # 对方新消息→自动回复；索要简历→发简历（第 0.5 步）
+    ├── sync_outcomes.py / self_eval.py       # 状态同步 + 自我评价/概率校准
+    ├── auto_run.py / register_task.py        # 定时任务入口/注册
+    ├── config.example.json    # 配置示例（复制为 config.json 后修改）
+    ├── requirements.txt
+    └── README.md              # 工程完整说明
+```
+
+## 使用
+
+1. 安装 Python 依赖（建议虚拟环境）：`pip install -r job-apply/requirements.txt`（`websocket-client`、`chinesecalendar`）。
+2. 复制配置：`job-apply/config.example.json` → `job-apply/config.json`，改成你的关键词、城市、期望薪资、`ai_note`、`auto_reply` 等。
+3. 安装 Skill：把 `SKILL.md` 与 `references/` 放到 `~/.claude/skills/resume-auto-apply/`，把 `SKILL.md` 里的工作目录改成你的 `job-apply` 路径。
+4. 首次登录：运行 `start.py`，在打开的 Chrome 窗口里分别扫码登录四个平台（登录态保存在 `job-apply/profiles/liepin/`，请勿分享）。
+5. 之后对 Claude 说「自动投简历」即可：登录检查 + 四窗口平铺 → 第 0.5 步处理对方消息 → 刷新画像 → 四平台子代理 搜索 → 演练 → 你确认后真实投递 → 复盘。
+
+### 自动回复配置（`config.json → apply.auto_reply`）
+
+```json
+"auto_reply": {
+  "enabled": true,
+  "text": "您好，我是……利用 AI 开发的自动投递简历助手。如果想具体了解信息，请直接电话联系我的开发者。",
+  "github_text": "本助手 Skill 已上传至 GitHub，链接：{url}",
+  "github_url": "https://github.com/<你的账号>/resume-auto-apply"
+}
+```
+
+- `text` 为正文；`github_url` 非空时自动在末尾追加 `github_text`（`{url}` 替换为链接），留空则不带 GitHub 句。
+- `enabled: false` 可关闭自动回复（只保留「索要简历 → 发简历」）。
+
+## 隐私与合规
+
+- 登录态（`profiles/`）、投递记录、截图、`data/` 均在本地，**不要提交到仓库**（`.gitignore` 已忽略 `profiles/`、`data/`、`config.json`）。
+- 不接触账号密码；遇到验证码（猎聘/智联/BOSS）会停下交由人工处理。
+- 仅用于个人求职学习；请控制投递频率、遵守各招聘平台规则。
