@@ -34,7 +34,7 @@ def load_profile() -> dict:
 # 常见人力外包/劳务派遣公司（公司名包含即命中）—— 名单可自行增删
 OUTSOURCING_COMPANIES = [
     "中软国际", "软通动力", "软通", "文思海辉", "文思创新", "法本信息", "法本",
-    "外企德科", "德科", "中电金信", "京北方", "博彦科技", "博彦", "中科软",
+    "外企德科", "德科", "科锐国际", "科锐", "中电金信", "京北方", "博彦科技", "博彦", "中科软",
     "东软集团", "东软", "佰钧成", "诚迈科技", "诚迈", "中科创达", "人瑞人才",
     "人瑞", "万宝盛华", "易才", "FESCO", "中智", "亿达信息", "宇信科技",
     "长亮科技", "高伟达", "南天信息", "神州信息", "太极股份", "华宇软件",
@@ -343,11 +343,24 @@ def evaluate(job: dict, rules: dict | None = None, card_level: bool = False) -> 
     if f_hits:
         exclude("工厂/工业管理系统类岗位（" + "、".join(dict.fromkeys(f_hits)) + "）")
 
-    # 3) 外包公司名单
+    # 3) 外包公司名单（岗位公司名 + 招聘方/顾问公司名 都查；匿名化的外包岗如「某深圳大型通信设备公司」
+    #    只能靠详情页里的招聘顾问/发布者公司名识别，如「猎头顾问 · 北京科锐国际人力资源股份有限公司」）
+    recruiter_text = (job.get("recruiter_text") or "").strip()
+    out_hit = ""
     for name in OUTSOURCING_COMPANIES:
-        if name.lower() in company.lower():
-            exclude(f"公司在常见外包/人力公司名单（{name}）")
+        nl = name.lower()
+        if nl in company.lower():
+            out_hit = f"公司在常见外包/人力公司名单（{name}）"
             break
+        if recruiter_text and nl in recruiter_text.lower():
+            out_hit = f"招聘方是外包/人力公司（{name}｜{recruiter_text[:40]}）"
+            break
+    if not out_hit:
+        m_hr = re.search(r"人力资源|劳务派遣|劳务服务|人才服务|人力资本", company + " " + recruiter_text)
+        if m_hr:
+            out_hit = f"公司/招聘方是人力资源/劳务公司（{m_hr.group(0)}｜{(recruiter_text or company)[:40]}）"
+    if out_hit:
+        exclude(out_hit)
 
     # 4) 招转培 / 骗简历
     for term in SCAM_TERMS:

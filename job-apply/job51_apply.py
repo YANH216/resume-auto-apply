@@ -165,33 +165,51 @@ def is_captcha_page(c) -> bool:
 
 
 def drag_slider(c) -> bool:
-    """51job 弹出滑块访问验证时，用鼠标拖动滑块通过（用户已授权由脚本代拖）。返回是否通过。"""
-    pos = c.js(
-        r"""
-        (() => {
-          const sels = ['.btn_slide', '.nc_iconfont.btn_slide', '#nc_1_n1z', '[class*=slide-btn]',
-                        '[class*=slider] [class*=btn]', '[class*=slider] [class*=handle]', '[class*=slider] [class*=block]',
-                        '[class*=captcha] [class*=btn]'];
-          for (const s of sels) {
-            const el = document.querySelector(s);
-            if (!el) continue;
-            const r = el.getBoundingClientRect();
-            if (r.width === 0 || r.height === 0) continue;
-            let track = el.closest('[class*=scale], [class*=track], [class*=slider]');
-            const tr = track ? track.getBoundingClientRect() : null;
-            const tx = tr ? tr.right - 3 : Math.min(window.innerWidth - 10, r.x + 260);
-            return {x: r.x + r.width / 2, y: r.y + r.height / 2, tx, ty: r.y + r.height / 2, cls: String(el.className).slice(0, 50)};
-          }
-          return null;
-        })()
-        """
-    )
-    if not pos:
-        print("[WARN] 找不到滑块把手")
-        return False
-    print(f"[INFO] 检测到滑块验证，自动拖动通过（{pos.get('cls', '')}）…")
-    c.mouse_drag(pos["x"], pos["y"], pos["tx"], pos["ty"], steps=36, step_delay=0.02)
-    time.sleep(1.8)
+    """51job 弹出滑块访问验证时，用鼠标拖动滑块通过（用户已授权由脚本代拖）。返回是否通过。
+
+    51job 当前的「访问验证」是阿里云滑块（DOM：`#WAF_NC_WRAPPER` →
+    `#aliyunCaptcha-sliding-wrapper` → `#aliyunCaptcha-sliding-slider` 圆角方块把手 × 40px，
+    `#aliyunCaptcha-sliding-text-box` 是轨道，宽 320px）。把把手从轨道左端拖到轨道最右端即可。
+    旧版 nc 滑块（`.btn_slide` / `#nc_1_n1z` 等）选择器保留兜底。
+    """
+    for _attempt in range(2):
+        pos = c.js(
+            r"""
+            (() => {
+              const sels = ['#aliyunCaptcha-sliding-slider', '.aliyunCaptcha-sliding-slider',
+                            '.btn_slide', '.nc_iconfont.btn_slide', '#nc_1_n1z', '[class*=slide-btn]',
+                            '[class*=slider] [class*=btn]', '[class*=slider] [class*=handle]', '[class*=slider] [class*=block]',
+                            '[class*=captcha] [class*=btn]'];
+              for (const s of sels) {
+                const el = document.querySelector(s);
+                if (!el) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width === 0 || r.height === 0) continue;
+                let track = null;
+                const isAliyun = /aliyuncaptcha/i.test(String(el.id || '') + ' ' + String(el.className || ''));
+                if (isAliyun) {
+                  track = document.querySelector('#aliyunCaptcha-sliding-text-box, .aliyunCaptcha-sliding-text-box')
+                       || document.querySelector('#aliyunCaptcha-sliding-wrapper, .aliyunCaptcha-sliding-wrapper');
+                }
+                if (!track) track = el.closest('[class*=scale], [class*=track], [class*=slider]');
+                if (track === el) track = null;
+                const tr = track ? track.getBoundingClientRect() : null;
+                const tx = tr ? tr.right - r.width / 2 - 1 : Math.min(window.innerWidth - 10, r.x + 260);
+                return {x: r.x + r.width / 2, y: r.y + r.height / 2, tx, ty: r.y + r.height / 2,
+                        cls: String(el.id || el.className).slice(0, 50)};
+              }
+              return null;
+            })()
+            """
+        )
+        if not pos:
+            print("[WARN] 找不到滑块把手")
+            return False
+        print(f"[INFO] 检测到滑块验证，自动拖动通过（{pos.get('cls', '')}）…")
+        c.mouse_drag(pos["x"], pos["y"], pos["tx"], pos["ty"], steps=36, step_delay=0.02)
+        time.sleep(2.0)
+        if not is_captcha_page(c):
+            return True
     return not is_captcha_page(c)
 
 

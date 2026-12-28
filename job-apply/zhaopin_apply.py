@@ -274,6 +274,7 @@ def build_merged(job: dict, detail: dict) -> dict:
         "salary_text": salary_text,
         "jd_text": (st.get("description") or detail.get("text_jd") or job.get("jd_text") or "").strip(),
         "company_text": (detail.get("company_text") or job.get("company_text") or "").strip(),
+        "recruiter_text": " ".join(x for x in (proxy, (detail.get("publisher_seg") or "")) if x).strip(),
         "posted_text": posted,
         "active_text": active,
         "is_headhunter": is_headhunter,

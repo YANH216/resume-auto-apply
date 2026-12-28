@@ -32,5 +32,11 @@
       "github_text": "本助手 Skill 已上传至 GitHub，链接：{url}",
       "github_url": ""
     }
+  },
+  "notify": {
+    "qq": {
+      "enabled": false,
+      "script": "path/to/qq-notify/notify.py"
+    }
   }
 }

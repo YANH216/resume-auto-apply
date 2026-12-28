@@ -67,6 +67,7 @@ DETAIL_JS = r"""
     salary_text: salary,
     jd_text: jd,
     company_text: comp,
+    boss_info: bossInfo.slice(0, 150),  // 如「张女士 | 科锐国际 | · | 猎头顾问」→ 外包/人力资源公司识别用
     posted_text: upd ? upd[1] : '',
     active_text: active,
     apply_btn: btn ? (btn.innerText || '').trim() : '',
@@ -201,6 +202,7 @@ def process_job(c, job: dict, cfg: dict, submit: bool) -> dict:
         "salary_text": detail.get("salary_text") or job.get("salary_text") or "",
         "jd_text": detail.get("jd_text", ""),
         "company_text": detail.get("company_text", ""),
+        "recruiter_text": detail.get("boss_info", ""),
         "posted_text": detail.get("posted_text", ""),
         "active_text": active_norm,
         "is_headhunter_detail": detail.get("is_headhunter_detail", False),

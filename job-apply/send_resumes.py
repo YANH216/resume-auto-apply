@@ -30,7 +30,7 @@ import hashlib
 import json
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import core
 import skill_health
@@ -39,6 +39,7 @@ STATE_FILE = core.DATA_DIR / "resume_requests.json"
 CONFIG_FILE = core.ROOT / "config.json"
 PLATFORM_NAMES = {"liepin": "猎聘", "boss": "BOSS直聘", "zhaopin": "智联招聘", "job51": "前程无忧"}
 DEFAULT_PLATFORMS = ["liepin", "boss", "zhaopin"]
+MAX_COMM_AGE_DAYS = 14  # 只看最近 14 天内（会话列表时间）有来往的会话；更早的就不再检查对方是否回复
 
 # ---------------------------------------------------------------- 简历索要识别
 
@@ -53,12 +54,14 @@ RESUME_NOT_REQUEST_RE = [re.compile(p) for p in RESUME_NOT_REQUEST]
 
 # 「索要简历」的说法
 RESUME_REQUEST = [
-    # 发/给/提供/传… + 简历
-    r"(发|发送|发一下|发下|发一份|发份|发个|发我|发过来|给|给我|给一下|提供|提供一下|传|传一下|传下|上传|分享|丢|扔|递|带|附)\s*.{0,8}(简历|履历|resume|cv)",
+    # 发/给/提供/传… + 简历（注意别把「递/带」这类字收进来：「诚邀您投递简历」不是索要简历）
+    r"(发|发送|发一下|发下|发一份|发份|发个|发我|发过来|给|给我|给一下|提供|提供一下|传|传一下|传下|上传|分享|丢|扔|附)\s*.{0,8}(简历|履历|resume|cv)",
     # 简历… + 发/给/提供/看看…
     r"(简历|履历|resume|cv)\s*.{0,8}(发|给|提供|传|过来|拿来|看看|看下|看一下|发我|发一下|发一份|发份|方便|呢|呗|来一份)",
     # 要/需要/想要/求/能否/方便/麻烦… + 简历
-    r"(要|需要|想要|求|索取|看下|看看|看一下|能否|能不能|可以|方便|麻烦|有没有|有)\s*.{0,8}(一份|份|下|你的|您的|我的)?\s*(简历|履历|resume|cv)",
+    r"(要|需要|想要|求|索取|看下|看看|看一下|能否|能不能|方便|麻烦|有没有)\s*.{0,8}(一份|份|下|你的|您的|我的)?\s*(简历|履历|resume|cv)",
+    # 有简历吗 / 有份简历吗
+    r"有\s*(你的|您的|一份|份)?\s*(简历|履历)\s*(吗|么|嘛|呢)",
     # 英文
     r"(send|share|provide|attach|forward|email|need|want|request)\b.{0,24}\b(resume|cv)\b",
     r"\b(resume|cv)\b.{0,16}\b(send|share|provide|attach|forward|email|please)\b",
@@ -252,11 +255,75 @@ def match_applied(recs: list[dict], text: str) -> dict | None:
 
 
 def _sig(msgs: list[dict]) -> str:
-    """同一段对方留言的签名（用于去重）。"""
+    """同一段对方留言的签名（用于日志）。"""
     parts = []
     for m in msgs:
         parts.append(f"{m.get('mid') or ''}:{m.get('text') or m.get('all') or ''}")
     return hashlib.sha1("||".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+_WEEKDAY_CN = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
+
+
+def parse_list_time(text: str, now: datetime | None = None) -> datetime | None:
+    """解析聊天列表里的时间文案（如 15:29 / 昨天 / 昨天 14:09 / 星期六 / 12月17日 / 11月30日）→ datetime。"""
+    now = now or datetime.now()
+    s = (text or "").strip()
+    if not s:
+        return None
+    m_hm = re.search(r"(\d{1,2}):(\d{2})", s)
+    hm = (int(m_hm.group(1)), int(m_hm.group(2))) if m_hm else None
+    if "昨天" in s or "昨日" in s:
+        d = now - timedelta(days=1)
+        return d.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0) if hm else d.replace(hour=12)
+    if "前天" in s:
+        d = now - timedelta(days=2)
+        return d.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0) if hm else d.replace(hour=12)
+    m_ymd = re.search(r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})", s)
+    if m_ymd:
+        try:
+            return datetime(int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3)))
+        except ValueError:
+            return None
+    m_md = re.search(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日", s)
+    if m_md:
+        try:
+            dt = datetime(now.year, int(m_md.group(1)), int(m_md.group(2)))
+        except ValueError:
+            return None
+        if dt > now + timedelta(days=1):
+            dt = dt.replace(year=now.year - 1)
+        return dt
+    m_wk = re.search(r"(?:星期|周)\s*([一二三四五六日天])", s)
+    if m_wk:
+        wd = _WEEKDAY_CN[m_wk.group(1)]
+        delta = (now.weekday() - wd) % 7
+        return (now - timedelta(days=delta)).replace(hour=12, minute=0, second=0, microsecond=0)
+    m_rel = re.search(r"(\d+)\s*(分钟|小时|天)前", s)
+    if m_rel:
+        n = int(m_rel.group(1))
+        unit = m_rel.group(2)
+        if unit == "分钟":
+            return now - timedelta(minutes=n)
+        if unit == "小时":
+            return now - timedelta(hours=n)
+        return now - timedelta(days=n)
+    if "刚刚" in s:
+        return now
+    if hm is not None:  # 只有 HH:MM → 今天
+        return now.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0)
+    return None
+
+
+def _is_recent(text: str, days: int, now: datetime | None = None) -> bool:
+    """列表时间文案是否在最近 days 天内（解析不了 → False；days<=0 表示不限）。"""
+    now = now or datetime.now()
+    if days <= 0:
+        return True
+    dt = parse_list_time(text, now)
+    if dt is None:
+        return False
+    return (now.date() - dt.date()).days <= days
 
 
 def _center(c, expr: str):
@@ -319,9 +386,12 @@ BOSS_MSG_JS = r"""
   const friend = m.classList.contains('item-friend');
   const system = m.classList.contains('item-system');
   const tc = m.querySelector('.text-content');
+  const dlg = m.querySelector('.message-dialog-both');
   return {
     i, mid: m.getAttribute('data-mid') || '', self, friend, system,
     text: tc ? (tc.innerText || '').trim() : '',
+    cardText: dlg ? (dlg.innerText || '').replace(/\n+/g, ' ').trim() : '',
+    cardButtons: dlg ? [...dlg.querySelectorAll('.card-btn')].map(b => (b.innerText || '').trim()) : [],
     all: (m.innerText || '').replace(/\n+/g, ' ').trim()
   };
 }))()
@@ -431,11 +501,27 @@ def boss_send_resume(c) -> tuple[str, str]:
 
 
 def boss_send_text(c, text: str) -> bool:
-    """在已打开的 BOSS 聊天页输入并发送一条文字消息（Enter 发送，不行再点「发送」按钮）。"""
+    """在已打开的 BOSS 聊天页输入并发送一条文字消息（Enter 发送，不行再点「发送」按钮）。
+
+    校验看消息记录（.chat-record .message-item）里有没有出现这条消息——之前用 body.innerText 判断，
+    输入框里没发出去的文字也会算进去，导致误判成功。
+    """
     if not text:
         return False
-    try:
-        focused = c.js(r"""(() => {
+    prefix = text[:12]
+
+    def _sent() -> bool:
+        try:
+            return bool(c.js(
+                "(() => [...document.querySelectorAll('.chat-record .message-item.item-myself .text-content')]"
+                ".some(x => (x.innerText || '').includes(__P__)))()"
+                .replace("__P__", json.dumps(prefix, ensure_ascii=False))
+            ))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _focus() -> bool:
+        return bool(c.js(r"""(() => {
           const el = document.querySelector('#chat-input, .chat-input[contenteditable="true"], textarea.input-area');
           if (!el) return false;
           const r = el.getBoundingClientRect();
@@ -449,16 +535,20 @@ def boss_send_text(c, text: str) -> bool:
             sel.addRange(range);
           } else if (el.select) { el.select(); }
           return true;
-        })()""")
-        if not focused:
+        })()"""))
+
+    try:
+        if not _focus():
             return False
         c.cmd("Input.insertText", {"text": text})
         time.sleep(0.8)
         c.cmd("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13, "text": "\r"})
         c.cmd("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})
-        time.sleep(1.8)
-        if text[:12] in c.body_text():
-            return True
+        for _ in range(8):
+            time.sleep(0.5)
+            if _sent():
+                return True
+        # 兜底：点「发送」按钮
         pos = c.js(r"""(() => {
           const els = [...document.querySelectorAll('button, div, span')];
           for (const el of els) {
@@ -466,22 +556,28 @@ def boss_send_text(c, text: str) -> bool:
             if (/disabled|disable/.test(String(el.className || ''))) continue;
             const r = el.getBoundingClientRect();
             if (r.width === 0 || r.height === 0) continue;
-            el.scrollIntoView({block: 'center', inline: 'center'});
-            const r2 = el.getBoundingClientRect();
-            return {x: r2.x + r2.width / 2, y: r2.y + r2.height / 2};
+            const inView = r.top >= 0 && r.left >= 0 && r.bottom <= window.innerHeight && r.right <= window.innerWidth;
+            return {inView, x: r.x + r.width / 2, y: r.y + r.height / 2};
           }
           return null;
         })()""")
-        if not pos:
-            return False
-        c.mouse_click(pos["x"], pos["y"])
-        time.sleep(1.8)
-        return text[:12] in c.body_text()
+        if pos:
+            if pos.get("inView"):
+                c.mouse_click(pos["x"], pos["y"])
+            else:
+                c.js("(() => { const b = document.querySelector('button.btn-send, .btn-send'); if (b) b.click(); return !!b; })()")
+            for _ in range(8):
+                time.sleep(0.5)
+                if _sent():
+                    return True
+        return False
     except Exception:  # noqa: BLE001
         return False
 
 
-def process_boss(recs: list[dict], submit: bool, only_jobs: set[str], state: dict, reply_text: str = "") -> list[dict]:
+def process_boss(submit: bool, only_jobs: set[str], state: dict, reply_text: str = "",
+                 days: int = MAX_COMM_AGE_DAYS) -> list[dict]:
+    """BOSS直聘：检查会话列表里「最近 days 天内对方有回复」的会话（不限是否本系统投递的岗位）。"""
     results: list[dict] = []
     c = core.Chrome("boss", start_url=BOSS_CHAT_URL)
     try:
@@ -495,52 +591,56 @@ def process_boss(recs: list[dict], submit: bool, only_jobs: set[str], state: dic
             return results
         time.sleep(2.0)
         convs = c.js(BOSS_LIST_JS) or []
-        print(f"[resume][BOSS直聘] 会话 {len(convs)} 个，已投递记录 {len(recs)} 个")
+        print(f"[resume][BOSS直聘] 会话 {len(convs)} 个（检查最近 {days} 天内对方有回复的会话）")
+        now = datetime.now()
         for cv in convs:
-            last_is_mine = bool((cv.get("status") or "").strip()) or bool(cv.get("unread"))
-            # 只处理「最后一条不是我方发的」会话（对方有回复）
-            if last_is_mine:
+            # 有 .message-status（[送达]/[已读]）= 最后一条是我方消息 → 对方还没回复。
+            # 注意：未读红点（unread）是「对方发来的消息未读」，恰恰要处理，不能当跳过条件（之前 bug：把未读当成了我方消息）
+            if (cv.get("status") or "").strip():
+                continue
+            if not _is_recent(cv.get("time") or "", days, now):
                 continue
             if not _boss_click_item(c, cv["idx"]):
                 continue
             time.sleep(2.2)
             posi = c.js(BOSS_POS_JS) or ""
-            rec = match_applied(recs, posi + " " + (cv.get("company") or ""))
-            if not rec or (only_jobs and str(rec.get("job_id")) not in only_jobs):
-                continue
             msgs = c.js(BOSS_MSG_JS) or []
-            # 边界 = 我方最后一条消息之后（系统消息如「对方已同意，您的附件简历已发送给对方」不算边界；
-            # 简历/自动回复各按「同一会话从头到尾只做一次」去重，不会重复发）
+            # 边界 = 我方最后一条消息之后（系统消息不算边界；简历/自动回复各按「同一会话从头到尾只做一次」去重）
             last_mine = max([m["i"] for m in msgs if m.get("self")], default=-1)
             tail = [m for m in msgs if m.get("friend") and m["i"] > last_mine]
             # 对方真正发来的文字消息（推广卡片没有 .text-content，不算）
-            any_msgs = [m for m in tail if (m.get("text") or "").strip()]
-            if not any_msgs:
+            text_msgs = [m for m in tail if (m.get("text") or "").strip()]
+            # BOSS「求简历」卡片：「我想要一份您的附件简历，您是否同意 拒绝 同意」(.message-dialog-both)
+            card_reqs = [m for m in tail if "简历" in (m.get("cardText") or "")
+                         and "同意" in (m.get("cardButtons") or [])]
+            if not text_msgs and not card_reqs:
                 continue
-            req_msgs = [m for m in any_msgs if is_resume_request(m.get("text") or "")]
-            sig = _sig(tail)
-            key = f"boss:{rec.get('job_id')}"
-            last_text = (any_msgs[-1].get("text") or "")[:200]
+            req_msgs = [m for m in text_msgs if is_resume_request(m.get("text") or "")]
+            is_req = bool(req_msgs or card_reqs)
+            last_text = (text_msgs[-1].get("text") if text_msgs else card_reqs[-1].get("cardText")) or ""
+            last_text = last_text[:200]
+            key = f"boss:conv:{cv.get('company') or ''}|{cv.get('name') or ''}"
+            if only_jobs and not any(j in key or j in posi for j in only_jobs):
+                continue
             base = {
                 "ts": datetime.now().isoformat(timespec="seconds"), "platform": "boss", "key": key,
-                "job_id": rec.get("job_id"), "title": rec.get("title"), "company": rec.get("company"),
+                "job": posi.replace("\n", " ")[:100],
                 "hr": cv.get("name"), "conversation": cv.get("company") or cv.get("name"),
-                "request_text": last_text, "sig": sig, "is_request": bool(req_msgs),
+                "request_text": last_text, "sig": _sig(tail), "is_request": is_req,
                 "mode": "submit" if submit else "dry_run",
             }
             resume_done, reply_done = _check_prev(state, key)
-            is_req = bool(req_msgs)
             need_resume, need_reply = decide_actions(resume_done, reply_done, is_req, reply_text)
             if not need_resume and not need_reply:
                 why = "简历已投递过（只投一次）" if is_req else ("自动回复已发过（只回一次）" if reply_done else "无需处理")
-                print(f"[resume][BOSS直聘] {rec.get('title')}｜{rec.get('company')}：{why} → 跳过（{last_text[:40]}）")
+                print(f"[resume][BOSS直聘] {cv.get('name')}｜{cv.get('company')}：{why} → 跳过（{last_text[:40]}）")
                 continue
             res = _process_actions(
                 base, state, submit, need_resume, is_req, need_reply,
                 lambda: boss_send_resume(c), lambda t: boss_send_text(c, t), reply_text,
             )
             results.append(res)
-            print(f"[resume][BOSS直聘] {rec.get('title')}｜{rec.get('company')}｜{cv.get('name')} → {res['status']}（{_fmt_actions(res['actions'])}）：{last_text[:60]}")
+            print(f"[resume][BOSS直聘] {cv.get('name')}｜{cv.get('company')}｜{posi[:30]} → {res['status']}（{_fmt_actions(res['actions'])}）：{last_text[:60]}")
             if submit:
                 time.sleep(2.5)
     finally:
@@ -697,9 +797,25 @@ def liepin_send_resume(c) -> tuple[str, str]:
 
 
 def liepin_send_text(c, text: str) -> bool:
-    """在已打开的猎聘聊天窗（textarea.im-ui-textarea）输入并发送一条文字消息。"""
+    """在已打开的猎聘聊天窗（textarea.im-ui-textarea）输入并发送一条文字消息。
+
+    平铺窗口较矮时聊天窗底部（发送按钮）在视口外 → 鼠标点不到，改用 JS click / 回车；
+    校验看消息列表 `.im-ui-message-item`（不能用 body.innerText：输入框里的文字也算进去）。
+    """
     if not text:
         return False
+    prefix = text[:12]
+
+    def _sent() -> bool:
+        try:
+            return bool(c.js(
+                "(() => [...document.querySelectorAll('.im-ui-chat-container .im-ui-message-item')]"
+                ".some(m => (m.innerText || '').includes(__P__)))()"
+                .replace("__P__", json.dumps(prefix, ensure_ascii=False))
+            ))
+        except Exception:  # noqa: BLE001
+            return False
+
     try:
         focused = c.js(r"""(() => {
           const cont = document.querySelector('.im-ui-chat-container') || document;
@@ -715,27 +831,35 @@ def liepin_send_text(c, text: str) -> bool:
             return False
         c.cmd("Input.insertText", {"text": text})
         time.sleep(0.8)
-        pos = c.js(r"""(() => {
+        st = c.js(r"""(() => {
           const cont = document.querySelector('.im-ui-chat-container') || document;
           const btn = [...cont.querySelectorAll('button')].find(b => (b.innerText || '').trim() === '发送');
           if (!btn) return null;
           if (btn.disabled || /disabled/.test(String(btn.className || ''))) return null;
           const r = btn.getBoundingClientRect();
           if (r.width === 0 || r.height === 0) return null;
-          return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+          const inView = r.top >= 0 && r.left >= 0 && r.bottom <= window.innerHeight && r.right <= window.innerWidth;
+          return {inView, x: r.x + r.width / 2, y: r.y + r.height / 2};
         })()""")
-        if pos:
-            c.mouse_click(pos["x"], pos["y"])
+        if st and st.get("inView"):
+            c.mouse_click(st["x"], st["y"])
+        elif st:
+            c.js("(() => { const cont = document.querySelector('.im-ui-chat-container') || document; const btn = [...cont.querySelectorAll('button')].find(b => (b.innerText || '').trim() === '发送'); if (btn) btn.click(); return !!btn; })()")
         else:
             c.cmd("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13, "text": "\r"})
             c.cmd("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})
-        time.sleep(1.8)
-        return text[:12] in c.body_text()
+        for _ in range(10):
+            time.sleep(0.5)
+            if _sent():
+                return True
+        return False
     except Exception:  # noqa: BLE001
         return False
 
 
-def process_liepin(recs: list[dict], submit: bool, only_jobs: set[str], state: dict, reply_text: str = "") -> list[dict]:
+def process_liepin(submit: bool, only_jobs: set[str], state: dict, reply_text: str = "",
+                   days: int = MAX_COMM_AGE_DAYS) -> list[dict]:
+    """猎聘：检查「我的沟通」里最近 days 天内对方有回复的会话（不限是否本系统投递的岗位）。"""
     results: list[dict] = []
     c = core.Chrome("liepin")
     try:
@@ -744,12 +868,14 @@ def process_liepin(recs: list[dict], submit: bool, only_jobs: set[str], state: d
             return results
         time.sleep(1.0)
         contacts = c.js(LIE_LIST_JS) or []
-        print(f"[resume][猎聘] 沟通联系人 {len(contacts)} 个，已投递记录 {len(recs)} 个")
+        print(f"[resume][猎聘] 沟通联系人 {len(contacts)} 个（检查最近 {days} 天内对方有回复的会话）")
+        now = datetime.now()
         for ct in contacts:
             if ct.get("mine"):
                 continue
-            msg = (ct.get("msg") or "").strip()
-            if any(msg.startswith(p) or p in msg[:20] for p in SYSTEM_PREVIEWS):
+            # 不看预览文案过滤（预览里可能带「[简历][优先沟通]」之类的标签，把对方真发的消息挡掉了）；
+            # 直接点开会话看消息内容来判断。超过 days 天的、系统提示类会话点开后 tail 为空会自然跳过。
+            if not _is_recent(ct.get("time") or "", days, now):
                 continue
             if not _liepin_click_contact(c, ct["idx"]):
                 continue
@@ -758,9 +884,6 @@ def process_liepin(recs: list[dict], submit: bool, only_jobs: set[str], state: d
             time.sleep(1.6)
             chat = c.js(LIE_CHAT_JS) or {}
             head = chat.get("head") or ""
-            rec = match_applied(recs, head)
-            if not rec or (only_jobs and str(rec.get("job_id")) not in only_jobs):
-                continue
             msgs = chat.get("msgs") or []
             last_self = max([m["i"] for m in msgs if m.get("self")], default=-1)
             tail = [m for m in msgs if m.get("recv") and m["i"] > last_self]
@@ -768,29 +891,31 @@ def process_liepin(recs: list[dict], submit: bool, only_jobs: set[str], state: d
             if not any_msgs:
                 continue
             req_msgs = [m for m in any_msgs if is_resume_request(m.get("text") or "")]
-            sig = _sig(tail)
-            key = f"liepin:{rec.get('job_id')}"
+            is_req = bool(req_msgs)
             last_text = (any_msgs[-1].get("text") or "")[:200]
+            conv_id = ct.get("toImid") or f"{ct.get('sub') or ''}|{ct.get('name') or ''}"
+            key = f"liepin:conv:{conv_id}"
+            if only_jobs and not any(j in key or j in head for j in only_jobs):
+                continue
             base = {
                 "ts": datetime.now().isoformat(timespec="seconds"), "platform": "liepin", "key": key,
-                "job_id": rec.get("job_id"), "title": rec.get("title"), "company": rec.get("company"),
+                "job": head[:100],
                 "hr": ct.get("name"), "conversation": ct.get("sub") or ct.get("name"),
-                "request_text": last_text, "sig": sig, "is_request": bool(req_msgs),
+                "request_text": last_text, "sig": _sig(tail), "is_request": is_req,
                 "mode": "submit" if submit else "dry_run",
             }
             resume_done, reply_done = _check_prev(state, key)
-            is_req = bool(req_msgs)
             need_resume, need_reply = decide_actions(resume_done, reply_done, is_req, reply_text)
             if not need_resume and not need_reply:
                 why = "简历已投递过（只投一次）" if is_req else ("自动回复已发过（只回一次）" if reply_done else "无需处理")
-                print(f"[resume][猎聘] {rec.get('title')}｜{rec.get('company')}：{why} → 跳过（{last_text[:40]}）")
+                print(f"[resume][猎聘] {ct.get('name')}｜{ct.get('sub') or ''}：{why} → 跳过（{last_text[:40]}）")
                 continue
             res = _process_actions(
                 base, state, submit, need_resume, is_req, need_reply,
                 lambda: liepin_send_resume(c), lambda t: liepin_send_text(c, t), reply_text,
             )
             results.append(res)
-            print(f"[resume][猎聘] {rec.get('title')}｜{rec.get('company')}｜{ct.get('name')} → {res['status']}（{_fmt_actions(res['actions'])}）：{last_text[:60]}")
+            print(f"[resume][猎聘] {ct.get('name')}｜{ct.get('sub') or ''}｜{head[:60]} → {res['status']}（{_fmt_actions(res['actions'])}）：{last_text[:60]}")
             if submit:
                 time.sleep(2.5)
     finally:
@@ -838,6 +963,7 @@ ZHAOPIN_CHAT_JS = r"""
       reqCard: !!reqCard,
       reqText: reqCard ? (reqCard.innerText || '').replace(/\n+/g, ' ').trim() : '',
       hasAgree: !!b.querySelector('.im-msg-11__btn--agree'),
+      agreed: !!b.querySelector('.im-msg-11__processed--agree'),
       resumeCard: !!b.querySelector('.im-msg-130')
     };
   });
@@ -966,24 +1092,48 @@ def zhaopin_send_resume(c, req_idx: int | None) -> tuple[str, str]:
     if dlg.get("found") and not dlg.get("clicked"):
         return "failed", "发送简历弹窗里找不到可用的「发送/确定」按钮"
 
-    time.sleep(2.0)
+    time.sleep(1.5)
     deadline = time.time() + 8
     after = before
     while time.time() < deadline:
         after = c.js(ZHAOPIN_CHAT_JS) or {"bubbles": []}
-        new = (after.get("bubbles") or [])[n_before:]
+        bubbles = after.get("bubbles") or []
+        new = bubbles[n_before:]
         if any(b.get("resumeCard") or ("简历" in (b.get("all") or "")) for b in new):
             return "sent", "已发送简历（对话里出现简历消息）"
-        if len(after.get("bubbles") or []) > n_before:
+        if len(bubbles) > n_before:
             return "sent_unverified", "对话新增了消息（未识别到简历卡片）"
+        # 索要卡片：同意后卡片会变成「已同意」（.im-msg-11__processed--agree），不一定会新增消息气泡
+        if req_idx is not None and req_idx < len(bubbles) and bubbles[req_idx].get("agreed"):
+            return "sent", "已同意对方的简历请求（卡片状态变为「已同意」，平台已发送简历）"
+        try:
+            if "发送简历成功" in c.body_text():
+                return "sent", "已发送简历（页面提示「发送简历成功」）"
+        except Exception:  # noqa: BLE001
+            pass
         time.sleep(1.0)
-    return "failed", "点击发送后对话里没有出现新消息"
+    return "failed", "点击发送后对话里没有出现新消息（卡片也未变为已同意）"
 
 
 def zhaopin_send_text(c, text: str) -> bool:
-    """在智联 IM 会话页（textarea.im-sender__input）输入并发送一条文字消息。"""
+    """在智联 IM 会话页（textarea.im-sender__input）输入并发送一条文字消息。
+
+    校验看消息气泡（.im-main-panel__timeline）里有没有出现这条消息，而不是整页 innerText。
+    """
     if not text:
         return False
+    prefix = text[:12]
+
+    def _sent() -> bool:
+        try:
+            return bool(c.js(
+                "(() => [...document.querySelectorAll('.im-main-panel__timeline .im-message__bubble')]"
+                ".some(b => (b.innerText || '').includes(__P__)))()"
+                .replace("__P__", json.dumps(prefix, ensure_ascii=False))
+            ))
+        except Exception:  # noqa: BLE001
+            return False
+
     try:
         focused = c.js(r"""(() => {
           const ta = document.querySelector('textarea.im-sender__input');
@@ -1004,18 +1154,27 @@ def zhaopin_send_text(c, text: str) -> bool:
           const r = btn.getBoundingClientRect();
           if (r.width === 0 || r.height === 0) return null;
           if (btn.disabled || /disabled/.test(String(btn.className || ''))) return null;
-          return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+          const inView = r.top >= 0 && r.left >= 0 && r.bottom <= window.innerHeight && r.right <= window.innerWidth;
+          return {inView, x: r.x + r.width / 2, y: r.y + r.height / 2};
         })()""")
         if not pos:
             return False
-        c.mouse_click(pos["x"], pos["y"])
-        time.sleep(1.8)
-        return text[:12] in c.body_text()
+        if pos.get("inView"):
+            c.mouse_click(pos["x"], pos["y"])
+        else:
+            c.js("(() => { const b = document.querySelector('button.im-sender__send-btn'); if (b) b.click(); return !!b; })()")
+        for _ in range(10):
+            time.sleep(0.5)
+            if _sent():
+                return True
+        return False
     except Exception:  # noqa: BLE001
         return False
 
 
-def process_zhaopin(recs: list[dict], submit: bool, only_jobs: set[str], state: dict, reply_text: str = "") -> list[dict]:
+def process_zhaopin(submit: bool, only_jobs: set[str], state: dict, reply_text: str = "",
+                    days: int = MAX_COMM_AGE_DAYS) -> list[dict]:
+    """智联：检查消息列表里最近 days 天内对方有回复的会话（不限是否本系统投递的岗位）。"""
     results: list[dict] = []
     c = core.Chrome("zhaopin", start_url=ZHAOPIN_IM_URL)
     try:
@@ -1029,22 +1188,14 @@ def process_zhaopin(recs: list[dict], submit: bool, only_jobs: set[str], state: 
             return results
         time.sleep(2.0)
         sessions = c.js(ZHAOPIN_LIST_JS) or []
-        print(f"[resume][智联招聘] 会话 {len(sessions)} 个，已投递记录 {len(recs)} 个")
+        print(f"[resume][智联招聘] 会话 {len(sessions)} 个（检查最近 {days} 天内对方有回复的会话）")
+        now = datetime.now()
         for sv in sessions:
             tag = (sv.get("tag") or "").strip()
-            is_ours = any(tag.startswith(t) for t in OUR_PREVIEW_TAGS)
-            # 匹配已投递记录（公司名可能被截断 / 岗位名）
-            rec = None
-            for r in recs:
-                if company_match(sv.get("company"), r.get("company")) or (
-                    norm(sv.get("job")) and norm(sv.get("job")) == norm(r.get("title"))
-                ) or (len(norm(sv.get("job") or "")) >= 4 and norm(sv.get("job")) in norm(r.get("title") or "")):
-                    rec = r
-                    break
-            if not rec or (only_jobs and str(rec.get("job_id")) not in only_jobs):
-                continue
             # 最后一条是我方消息（[送达]/[已读]/[未读]）→ 对方还没回复
-            if is_ours:
+            if any(tag.startswith(t) for t in OUR_PREVIEW_TAGS):
+                continue
+            if not _is_recent(sv.get("time") or "", days, now):
                 continue
             if not _zhaopin_click_session(c, sv["idx"]):
                 continue
@@ -1056,36 +1207,40 @@ def process_zhaopin(recs: list[dict], submit: bool, only_jobs: set[str], state: 
             last_self = max([b["i"] for b in bubbles if b.get("self")], default=-1)
             tail = [b for b in bubbles if not b.get("self") and b["i"] > last_self]
             card_reqs = [b for b in tail if b.get("reqCard") and b.get("hasAgree") and "简历" in (b.get("reqText") or "")]
-            text_reqs = [b for b in tail if not b.get("reqCard") and is_resume_request(b.get("text") or b.get("all") or "")]
-            # 对方发来的任何消息（文字 / 索要卡片）；纯图片等无文字气泡忽略
-            any_msgs = [b for b in tail if (b.get("text") or "").strip() or b.get("reqCard")]
-            if not any_msgs:
+            text_msgs = [b for b in tail if (b.get("text") or "").strip() and not b.get("reqCard")]
+            text_reqs = [b for b in text_msgs if is_resume_request(b.get("text") or "")]
+            if not text_msgs and not card_reqs:
                 continue
+            is_req = bool(card_reqs or text_reqs)
             req_idx = card_reqs[-1]["i"] if card_reqs else None
-            req_text = (card_reqs[-1].get("reqText") if card_reqs else (text_reqs[-1].get("text") if text_reqs else any_msgs[-1].get("text"))) or ""
-            sig = _sig(tail)
-            key = f"zhaopin:{rec.get('job_id')}"
+            req_text = (card_reqs[-1].get("reqText") if card_reqs else
+                        (text_reqs[-1].get("text") if text_reqs else text_msgs[-1].get("text"))) or ""
+            m_q = re.search(r"sessionId=([0-9a-zA-Z]+)", c.url())
+            sid = m_q.group(1) if m_q else ""
+            key = f"zhaopin:conv:{sid or ((sv.get('company') or '') + '|' + (sv.get('name') or ''))}"
+            if only_jobs and not any(j in key for j in only_jobs):
+                continue
             base = {
                 "ts": datetime.now().isoformat(timespec="seconds"), "platform": "zhaopin", "key": key,
-                "job_id": rec.get("job_id"), "title": rec.get("title"), "company": rec.get("company"),
+                "job": sv.get("job"),
                 "hr": sv.get("name"), "conversation": sv.get("company") or sv.get("name"),
-                "request_text": req_text[:200], "request_type": "card" if card_reqs else "text",
-                "sig": sig, "is_request": bool(card_reqs or text_reqs),
+                "request_text": req_text[:200],
+                "request_type": ("card" if card_reqs else "text") if is_req else "chat",
+                "sig": _sig(tail), "is_request": is_req,
                 "mode": "submit" if submit else "dry_run",
             }
-            has_resume = bool(card_reqs or text_reqs)
             resume_done, reply_done = _check_prev(state, key)
-            need_resume, need_reply = decide_actions(resume_done, reply_done, has_resume, reply_text)
+            need_resume, need_reply = decide_actions(resume_done, reply_done, is_req, reply_text)
             if not need_resume and not need_reply:
-                why = "简历已投递过（只投一次）" if has_resume else ("自动回复已发过（只回一次）" if reply_done else "无需处理")
-                print(f"[resume][智联招聘] {rec.get('title')}｜{rec.get('company')}：{why} → 跳过（{req_text[:40]}）")
+                why = "简历已投递过（只投一次）" if is_req else ("自动回复已发过（只回一次）" if reply_done else "无需处理")
+                print(f"[resume][智联招聘] {sv.get('name')}｜{sv.get('company')}：{why} → 跳过（{req_text[:40]}）")
                 continue
             res = _process_actions(
-                base, state, submit, need_resume, has_resume, need_reply,
+                base, state, submit, need_resume, is_req, need_reply,
                 lambda: zhaopin_send_resume(c, req_idx), lambda t: zhaopin_send_text(c, t), reply_text,
             )
             results.append(res)
-            print(f"[resume][智联招聘] {rec.get('title')}｜{rec.get('company')}｜{sv.get('name')} → {res['status']}（{_fmt_actions(res['actions'])}）：{req_text[:60]}")
+            print(f"[resume][智联招聘] {sv.get('name')}｜{sv.get('company')}｜{sv.get('job')} → {res['status']}（{_fmt_actions(res['actions'])}）：{req_text[:60]}")
             if submit:
                 time.sleep(2.5)
     finally:
@@ -1096,7 +1251,7 @@ def process_zhaopin(recs: list[dict], submit: bool, only_jobs: set[str], state: 
 # ---------------------------------------------------------------- applications 回写
 
 def _mark_applied_field(key: str, **fields) -> None:
-    """在 applications.json 的 applied 记录里写标记字段（resume_sent_at / auto_reply_at 等，不改状态）。"""
+    """在 applications.json 的 applied 记录里写标记字段（旧版按 job_id 的键；会话键下匹配不到时无副作用）。"""
     try:
         apps = core.load_applications()
         rec = (apps.get("applied") or {}).get(key)
@@ -1109,52 +1264,20 @@ def _mark_applied_field(key: str, **fields) -> None:
 
 # ================================================================ 入口
 
-MAX_COMM_AGE_DAYS = 14  # 超过 14 天前沟通（投递）的岗位：不再检查对方是否回复
-
-
-def _comm_days_ago(rec: dict, now: datetime | None = None) -> float | None:
-    """距「沟通（投递）时间」submitted_at 过去了多少天；没有/解析失败返回 None。"""
-    s = (rec.get("submitted_at") or "").strip()
-    if not s:
-        return None
-    try:
-        dt = datetime.fromisoformat(s)
-    except Exception:  # noqa: BLE001
-        return None
-    now = now or datetime.now()
-    return (now - dt).total_seconds() / 86400.0
-
-
 def main() -> int:
-    parser = argparse.ArgumentParser(description="对方索要简历 → 发简历（每岗位一次）；对方单纯聊天 → 回复自动回复语（每岗位一次）")
+    parser = argparse.ArgumentParser(
+        description="对方索要简历 → 发简历（同一会话只投一次）；对方单纯聊天 → 回复自动回复语（同一会话只回一次）")
     parser.add_argument("--submit", action="store_true", help="真正发送；不加则只演练（检测+打印）")
     parser.add_argument("--platform", action="append", default=None, help="只处理指定平台: liepin boss zhaopin（可重复）")
-    parser.add_argument("--job", action="append", default=None, help="只处理指定 job_id（可重复）")
+    parser.add_argument("--job", action="append", default=None, help="只处理 key/岗位标题包含该字符串的会话（调试用，可重复）")
     parser.add_argument("--days", type=int, default=MAX_COMM_AGE_DAYS,
-                        help="只检查最近 N 天内沟通（投递）的岗位（默认 14；0 表示不限）")
+                        help="只看最近 N 天内（会话列表时间）有来往的会话（默认 14；0 表示不限）")
     args = parser.parse_args()
 
     platforms = args.platform or list(DEFAULT_PLATFORMS)
     only_jobs = set(args.job or [])
     reply_text = build_auto_reply()
     print(f"[resume] 自动回复文案：{'开｜' + reply_text[:50] + ('…' if len(reply_text) > 50 else '') if reply_text else '关（config.json → apply.auto_reply.enabled / text 为空）'}")
-    apps = core.load_applications()
-    applied = apps.get("applied") or {}
-    by_platform: dict[str, list[dict]] = {}
-    skipped_old = 0
-    for key, rec in applied.items():
-        if isinstance(rec, dict) and rec.get("status") == "submitted":
-            if args.days and args.days > 0:
-                age = _comm_days_ago(rec)
-                if age is not None and age > args.days:
-                    skipped_old += 1
-                    continue
-            pf = key.split(":", 1)[0]
-            r = dict(rec)
-            r["job_id"] = rec.get("job_id") or key.split(":", 1)[-1]
-            by_platform.setdefault(pf, []).append(r)
-    if skipped_old:
-        print(f"[resume] 已跳过 {skipped_old} 个超过 {args.days} 天前沟通的岗位（不再检查对方是否回复）")
 
     state = load_state()
     all_results: list[dict] = []
@@ -1163,16 +1286,12 @@ def main() -> int:
         if pf == "job51":
             print(f"[resume][{name}] 网页端没有文字聊天入口，跳过")
             continue
-        recs = by_platform.get(pf, [])
-        if not recs:
-            print(f"[resume][{name}] 暂无已投递记录，跳过")
-            continue
         fn = {"boss": process_boss, "liepin": process_liepin, "zhaopin": process_zhaopin}.get(pf)
         if not fn:
             continue
-        print(f"[resume][{name}] {'真实发送' if args.submit else '演练（不发送）'}｜检查已投递岗位 {len(recs)} 个的会话")
+        print(f"[resume][{name}] {'真实发送' if args.submit else '演练（不发送）'}｜检查最近 {args.days} 天内对方有回复的会话")
         try:
-            all_results.extend(fn(recs, args.submit, only_jobs, state, reply_text))
+            all_results.extend(fn(args.submit, only_jobs, state, reply_text, args.days))
         except Exception as exc:  # noqa: BLE001
             print(f"[resume][{name}] 处理异常: {str(exc)[:200]}")
             skill_health.note(name, f"简历索要/自动回复检查异常（{type(exc).__name__}）", str(exc)[:200])

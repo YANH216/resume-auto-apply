@@ -53,11 +53,14 @@ DETAIL_JS = r"""
   const head = i >= 0 ? text.slice(0, i) : text.slice(0, 1500);
   const posted = (head.match(/(\d+\s*(?:天|个月|年)前更新|\d+月\d+日更新|今天更新|刚刚更新|昨日更新|今天发布|昨日发布)/) || [''])[0];
   const active = (head.match(/(\d+\s*小时前在线|\d+\s*天前在线|一两周前在线|\d+\s*周前在线|一周前在线|两周前在线|一个月前在线|\d+\s*个月前在线|半年前在线|刚刚活跃|今日活跃)/) || [''])[0];
+  // 招聘顾问/发布者所在公司（如「猎头顾问 · 北京科锐国际人力资源股份有限公司」）→ 外包/人力资源公司识别用
+  const recLine = (head.split('\n').find(l => l.includes('·') && /公司|集团|中心|事务所|工作室/.test(l)) || '').trim();
   const btn = document.querySelector('a.btn-main, .btn-main');
   return {
     url: location.href,
     jd_text: jd,
     company_text: comp,
+    recruiter: recLine.slice(0, 120),
     posted_text: posted,
     active_text: active,
     is_headhunter_detail: text.includes('猎头顾问'),
@@ -78,10 +81,25 @@ def send_ai_note(c, text: str) -> bool:
     """在已打开的对话窗里发送一条文字消息（如“AI 投递”说明）。
 
     用 CDP Input.insertText 模拟真实输入（React 输入框能识别）；先全选，覆盖掉可能残留的草稿。
+    注意：
+    - 2×2 平铺后窗口视口变矮（高约 480px），猎聘对话窗底部（发送按钮）可能落到视口外 → 按钮不在视口内时改用 JS click / 回车；
+    - 校验看消息列表 `.im-ui-message-item` 里是否真的出现了这条消息（不能看整页 innerText：
+      输入框里没发出去的文字也会算进 body.innerText，之前导致 note_sent 假阳性）。
     """
     if not text:
         return False
-    try:
+    prefix = text[:12]
+
+    def _msg_sent() -> bool:
+        try:
+            return bool(c.js(
+                "(() => [...document.querySelectorAll('.im-ui-message-item')].some(m => (m.innerText || '').includes(__P__)))()"
+                .replace("__P__", json.dumps(prefix, ensure_ascii=False))
+            ))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _focus_insert() -> bool:
         focused = c.js(
             """(() => {
                  const ta = document.querySelector('textarea.im-ui-textarea, .ant-im-modal textarea');
@@ -95,20 +113,59 @@ def send_ai_note(c, text: str) -> bool:
             return False
         c.cmd("Input.insertText", {"text": text})
         time.sleep(0.8)
-        pos = c.js(
+        return True
+
+    def _click_send() -> bool:
+        st = c.js(
             """(() => {
                  const btn = [...document.querySelectorAll('button')].find(b => (b.innerText || '').trim() === '发送');
                  if (!btn) return null;
+                 if (btn.disabled || /disabled/.test(String(btn.className || ''))) return null;
                  const r = btn.getBoundingClientRect();
                  if (r.width === 0 || r.height === 0) return null;
-                 return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+                 const inView = r.top >= 0 && r.left >= 0 && r.bottom <= window.innerHeight && r.right <= window.innerWidth;
+                 return {inView, x: r.x + r.width / 2, y: r.y + r.height / 2};
                })()"""
         )
-        if not pos:
+        if not st:
             return False
-        c.mouse_click(pos["x"], pos["y"])
-        time.sleep(1.5)
-        return text[:12] in c.body_text()
+        if st.get("inView"):
+            c.mouse_click(st["x"], st["y"])
+        else:
+            # 视口外（平铺窗口较矮）：真实鼠标点不到，直接触发按钮 click
+            c.js("(() => { const btn = [...document.querySelectorAll('button')].find(b => (b.innerText || '').trim() === '发送'); if (btn) btn.click(); return !!btn; })()")
+        return True
+
+    def _press_enter() -> None:
+        c.cmd("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13, "text": "\r"})
+        c.cmd("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})
+
+    try:
+        for _attempt in range(2):
+            if not _focus_insert():
+                return False
+            _click_send()
+            time.sleep(1.2)
+            for _ in range(8):
+                if _msg_sent():
+                    return True
+                time.sleep(0.5)
+            # 备用：回车发送
+            _focus_insert()
+            _press_enter()
+            time.sleep(1.2)
+            for _ in range(6):
+                if _msg_sent():
+                    return True
+                time.sleep(0.5)
+        # 没发出去：清掉输入框残留，避免留下草稿
+        try:
+            c.js("""(() => { const ta = document.querySelector('textarea.im-ui-textarea, .ant-im-modal textarea'); if (ta) { ta.focus(); ta.select(); } return true; })()""")
+            c.cmd("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 8})
+            c.cmd("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 8})
+        except Exception:  # noqa: BLE001
+            pass
+        return False
     except Exception:  # noqa: BLE001
         return False
 
@@ -145,6 +202,7 @@ def process_job(c, job: dict, cfg: dict, submit: bool, resume_contacted: bool = 
     c.wait_for("document.body && document.body.innerText.length > 300", timeout=15)
     detail = c.js(DETAIL_JS) or {}
     res["detail_head"] = detail.get("head", "")
+    res["recruiter"] = detail.get("recruiter", "")
     res["apply_btn"] = detail.get("apply_btn", "")
     res["posted_text"] = detail.get("posted_text", "")
     res["active_text"] = detail.get("active_text", "")
@@ -154,6 +212,7 @@ def process_job(c, job: dict, cfg: dict, submit: bool, resume_contacted: bool = 
     merged.update({
         "jd_text": detail.get("jd_text", ""),
         "company_text": detail.get("company_text", ""),
+        "recruiter_text": detail.get("recruiter", ""),
         "posted_text": detail.get("posted_text", ""),
         "active_text": detail.get("active_text", ""),
         "is_headhunter_detail": detail.get("is_headhunter_detail", False),

@@ -7,7 +7,7 @@
 
 1. **隐私红线**：个人信息（简历/姓名/电话/邮箱/cookie）只能在上述**四个招聘网站**内流转，绝不发往任何第三方服务/API。
 2. **不碰密码**：只复用你手动扫码登录后的浏览器资料（`profiles/liepin/` 是共享窗口的资料目录），脚本里没有密码。
-3. **真人节奏**：每天有上限、每次间隔随机；遇到验证码——智联/猎聘/BOSS 停下交给人工；前程无忧滑块按用户授权由脚本用鼠标拖动通过。
+3. **真人节奏**：每天有上限、每次间隔随机；遇到验证码——智联/猎聘/BOSS 停下交给人工；前程无忧滑块优先人工（脚本代拖需用户明确授权）。
 4. **不伪装指纹、不换 IP、不硬闯**。
 
 ## 为什么不用 Playwright 直接启动
@@ -76,18 +76,20 @@ $py = ".venv\Scripts\python.exe"
 - **智联招聘**：详情页「立即投递」→ 选择简历弹窗「立即申请」→ 成功提示「已向对方发送简历和打招呼语」→ IM 会话页发 AI 投递说明 → 核对按钮变「已投递」。
   坑：新手引导遮罩 `im-message-entry-guide__mask` 会盖住按钮（点击前移除）；窗口窄时按钮可能在视口外（点击前 `scrollIntoView`）。
 - **前程无忧**：详情页右上「立即投递」→ 选择简历弹窗「立即申请」→ 核对；网页端无文字聊天（只有微信扫码沟通），**AI 说明发不了**。
-  风控：连开约 6 个详情页会弹阿里云滑块「访问验证」→ `job51_apply.py` 会检测并用鼠标拖动滑块通过（`core.mouse_drag`），不行再等人工。
+  风控：连开约 6 个详情页会弹滑块「访问验证」（2026-12-28 起换成阿里云验证码 2.0：`#WAF_NC_WRAPPER` 弹窗 / 整页「访问验证 别离开…请按住滑块，拖动到最右边」；把手 `#aliyunCaptcha-sliding-slider`、轨道 `#aliyunCaptcha-sliding-text-box`）→ `job51_apply.py → drag_slider()` 已加新选择器，但**新滑块有行为/轨迹校验，脚本拖动会「验证失败，请刷新」**；失败后 `wait_captcha_clear` 等人工，仍不行记 `blocked_by_captcha` 停止本轮。
 
 ## 对方消息自动处理（`send_resumes.py`）
 
 - **时机**：每次投递任务开始时（`auto_run.py` 第 0.5 步；SKILL 手动执行也同样先做）。处理的是「上一轮投递之后」对方发来的留言。
-- **范围**：`data/applications.json` 里 status=submitted 的已投递岗位（= 已沟通过的岗位）对应的平台会话，**且沟通（投递）时间 `submitted_at` 在最近 14 天内**——超过 14 天前沟通的岗位不再检查对方是否回复（`--days` 可调，默认 14；0=不限）。
+- **范围**：各平台会话列表里**最后一条不是我们发的（对方有回复）且列表时间在最近 14 天内**的会话——不限是否本系统投递的岗位（HR 主动来消息的「新招呼」也算）；超过 14 天前沟通的不再检查（`--days` 可调，默认 14；0=不限）。列表时间解析：`HH:MM`/`昨天`/`星期X`/`M月D日` 等，解析不了就跳过。
 - **判定**：只看「对方在我方最后一条消息之后」的留言（两类动作二选一、不叠加）：
-  - **对方在索要简历 → 直接投递简历**：文字命中（发/给/提供/传 + 简历、简历 + 发/看看、求/方便/需要 + 简历 等，带「不用发/简历不合适/已收到」等否定排除）；智联的「我想要一份你的简历，你是否同意？」卡片也算。**同一岗位从头到尾只投递一次**（之后对方再要也不重复发，也不再回自动回复语）。
-  - **对方只是聊天（不是索要简历）→ 回复自动回复语**：文案 `config.json → apply.auto_reply`：`text` 是正文；`github_url` 填了之后自动在末尾追加 `github_text`（`{url}` 替换为链接）；`enabled=false` 可关闭。**同一岗位从头到尾只回复一次**。
+  - **对方在索要简历 → 直接投递简历**：文字命中（发/给/提供/传 + 简历、简历 + 发/看看、求/方便/需要 + 简历 等，带「不用发/简历不合适/已收到」等否定排除）；**BOSS「求简历」卡片**（「我想要一份您的附件简历，您是否同意 拒绝 同意」）与**智联「我想要一份你的简历，你是否同意？」卡片**也算。**同一会话从头到尾只投递一次**（之后对方再要也不重复发，也不再回自动回复语）。
+  - **对方只是聊天（不是索要简历）→ 回复自动回复语**：文案 `config.json → apply.auto_reply`：`text` 是正文；`github_url` 填了之后自动在末尾追加 `github_text`（`{url}` 替换为链接）；`enabled=false` 可关闭。**同一会话从头到尾只回复一次**。
 - **发送**：自动回复 = BOSS `#chat-input`(Enter/发送)｜猎聘 `textarea.im-ui-textarea` + 发送按钮｜智联 `textarea.im-sender__input` + `im-sender__send-btn`；简历 = BOSS「发简历 → 确定」；猎聘「发简历 → 立即投递」；智联「同意/发附件」或「发简历 → 选择简历 → 发送」；前程无忧无文字聊天跳过。
-- **去重**：`data/resume_requests.json`（`handled`=简历已发、`replied`=自动回复已发，键=`平台:job_id`，每个岗位各只做一次；`log` 记录每次检测/发送）；发送成功后在 `applications.json` 写 `resume_sent_at` / `auto_reply_at`。
-- 默认演练（只检测），`--submit` 才真正发送；`--platform` / `--job` / `--days` 过滤。
+  - 文字发送后**按消息列表校验**（`.im-ui-message-item` / `.chat-record .message-item` / `.im-message__bubble` 是否出现该文本），不用 body.innerText（输入框里的文字也会算进去）；平铺小窗口下发送按钮在视口外时改 JS click。
+  - 智联索要卡片：点「同意/发附件」成功后卡片变「已同意」（`.im-msg-11__processed--agree`）+ 可能 toast「发送简历成功」，**不一定新增消息气泡** → 以此作为成功依据。
+- **去重**：`data/resume_requests.json`（`handled`=简历已发、`replied`=自动回复已发，键=`<平台>:conv:<会话标识>`（BOSS `公司|HR名`、猎聘 toImid、智联 sessionId），每个会话各只做一次；`log` 记录每次检测/发送）。
+- 默认演练（只检测），`--submit` 才真正发送；`--platform` / `--job`（key/岗位包含该字符串）/ `--days` 过滤。
 
 ## 城市码
 
@@ -100,22 +102,38 @@ $py = ".venv\Scripts\python.exe"
 
 ## 筛选偏好（已固化在 config.json / rules.py）
 
-- 城市：杭州、南京、海口；接受猎头岗；严格排除外包/驻场/OD/派遣/外包公司名单。
+- 城市：杭州、南京、海口；接受猎头岗；严格排除外包/驻场/OD/派遣/外包公司名单、**人力资源/劳务公司**（公司名或招聘方/顾问公司名含「人力资源/劳务派遣/劳务服务/人才服务/人力资本」，如外企德科、北京科锐国际、XX人力资源服务公司；招聘方公司名取自猎聘详情页「猎头顾问 · XX公司」、BOSS `.job-boss-info`（如「张女士｜科锐国际｜猎头顾问」）、智联 proxyName — 匿名化成「某深圳大型通信设备公司」的外包岗靠它识别）。
 - **薪资**：按期望职位——杭州 ≥13K、南京 ≥12K、海口/海南 ≥12K；**必须标注 13 薪及以上**（14/15/16 薪也算）。
 - **工厂/工业管理系统类直接排除**：WMS/WCS/MES/MOM/PLM/ERP/SRM/SCADA/PLC/EMS、工控、工业自动化、工厂、车间、产线、仓储、制造执行、生产管理、设备管理、工业互联网，及工业自动化/电气机械/仪器仪表/整车制造/汽车制造/原材料/化工/冶金等行业。
 - **简历匹配**：JD 至少命中 2 个简历技能词（React/Vue/TS/Taro 小程序/React Native/鸿蒙 ArkTS/ECharts/Prompt/大模型等）；JD 额外要求 Python/Java/数据库/微服务**不影响**。
 - **排序**：候选按岗位新旧排序（新发布优先；智联/前程无忧用卡片发布时间，BOSS 列表无时间暂按相关度）。
 - 投递前需过详情页复核（薪资/13薪/时间/活跃度/JD/简历匹配）；已投递自动去重。
-- `AI 说明`：猎聘/智联/BOSS 会发 `config.json → apply.ai_note` 文案；前程无忧发不了。
+- `AI 说明`：猎聘/智联/BOSS 会发 `config.json → apply.ai_note` 文案；前程无忧发不了。猎聘的说明发送**校验看消息列表**（`.im-ui-message-item`）而不是整页 innerText；2×2 平铺小窗口下「发送」按钮在视口外时用 JS click（2026-12-28 修复：之前 AI 说明没发出去却记成 note_sent=True）。
+- **QQ 执行总结**：`auto_run.py → _finish_notify → send_qq_summary` 调 `E:\workspace\qq-notify\notify.py`；失败自动重试 3 次（间隔 5s/10s）；qq-notify 取 token 时主地址失败会重试并走备用地址。
 
 ## SKILL 与自动化
 
 - **SKILL**：`~/.claude/skills/resume-auto-apply/SKILL.md`（含 `references/platforms.md`、`references/rules.md`）。说“自动投简历”即可触发：`start.py` 打开四个平台并引导登录 + 四窗口 2×2 平铺（已登录直接继续）→ 第 0.5 步 `send_resumes.py`（最近 14 天沟通的岗位：索要简历发简历一次 / 单纯聊天回自动回复语一次）→ `profile.py --refresh` 刷新用户画像（**在线简历 + 期望职位**，规则自动随简历变化）→ 四平台搜索/演练/投递（**每个招聘平台一个子代理并行执行**）。若出现 `[SKILL_UPDATE_NEEDED]` 说明平台改版或策略变化，需要按 `references/platforms.md` 更新选择器/流程。
 - **自动化（Windows 计划任务）**：任务名 `JobApplyAutoTwiceDaily`，每周一~周五 **10:00 与 15:00** 运行 `.venv\Scripts\pythonw.exe -X utf8 auto_run.py`（工作目录本目录；`register_task.py` 注册）。
-  - `auto_run.py`：中国工作日判断（`chinese_calendar`，法定节假日/调休；非工作日跳过）→ `start.py` 检查登录并四平台窗口 2×2 平铺（未登录的平台本次跳过并记日志）→ **第 0.5 步 `send_resumes.py --platform <key> --submit`（每平台一个独立子任务：仅最近 14 天沟通的岗位——对方索要简历就发简历（每岗位一次）；对方单纯聊天就回自动回复语（每岗位一次））** → `profile.py --refresh` → 四平台各自 `*_search.py` + `*_apply.py --limit 5 --submit` → `sync_outcomes.py` → `self_eval.py`。
+  - `auto_run.py`：中国工作日判断（`chinese_calendar`，法定节假日/调休；非工作日跳过）→ `start.py` 检查登录并四平台窗口 2×2 平铺（未登录的平台本次跳过并记日志）→ **第 0.5 步 `send_resumes.py --platform <key> --submit`（每平台一个独立子任务：仅最近 14 天沟通的岗位——对方索要简历就发简历（每岗位一次）；对方单纯聊天就回自动回复语（每岗位一次））** → `profile.py --refresh` → 四平台各自 `*_search.py` + `*_apply.py --limit 5 --submit` → `sync_outcomes.py` → `self_eval.py` → **QQ 执行总结通知**（见下节）。
   - **平台子代理**：在 Claude Code 里执行投递任务时（SKILL 标准流程），主代理为 4 个平台各启动一个子代理（Agent 工具，并行）分别负责该平台的 `send_resumes.py --platform <key>` → 搜索 → 演练/投递，主代理只做登录、画像、汇总确认和复盘（详见 SKILL.md 的「平台子代理」）。定时任务没有 Claude 子代理，由脚本按平台逐个以独立子进程执行同样的链路。
   - 日志 `data/auto_runs/YYYY-MM-DD.log`、状态 `data/auto_status.json`、改版预警 `data/skill_health.json`。
-  - 演练：`python auto_run.py --dry-run --limit 1 --force --platforms liepin`；停用：`Unregister-ScheduledTask -TaskName JobApplyAutoTwiceDaily`。
+  - 演练：`python auto_run.py --dry-run --limit 1 --force --platforms liepin`；停用：`Unregister-ScheduledTask -TaskName JobApplyAutoTwiceDaily`；不发 QQ 通知：加 `--no-notify`。
+
+## QQ 执行总结通知（auto_run.py 定时任务）
+
+- 定时任务 `auto_run.py` 每次跑完（成功 / 有步骤异常 / 异常中断，含 `--only-resume`）都会把本次执行总结通过 **QQ 官方机器人**私聊发给用户，不在电脑旁也能知道结果；非工作日跳过时不发。
+- 通道：独立小工具 `E:\workspace\qq-notify\notify.py`（QQ 官方机器人 API；机器人配置在 `E:\workspace\qq-notify\config.json`，其中 `client_secret` 为 Windows DPAPI 密文）。
+- 本项目的开关与脚本路径在 `config.json → notify.qq`（已配置好）：
+
+  ```json
+  "notify": { "qq": { "enabled": true, "script": "E:\\workspace\\qq-notify\\notify.py" } }
+  ```
+
+  - `enabled=false` 或缺省 → 不发送；`--no-notify` 可让单次运行不发；`to` 可选（覆盖 qq-notify 里的 openid）。
+- 总结内容：时间与耗时、登录/未登录平台、第 0.5 步对方消息处理、本次新投递数量（按平台）与岗位明细（平台｜岗位｜公司｜薪资）、自我评价（匹配度 / 邀约概率 / 校准系数）、改版预警（`skill_health`）、异常步骤 / 中断错误。**只发统计与岗位信息，不发简历原文、联系方式等个人信息。**
+- 标题示例：`自动投递 12-28 10:00 完成：新投递 5 个`；有异常时 `自动投递 12-28 10:00 完成（有异常）：…`；异常中断时 `自动投递 12-28 10:00 异常中断：…`。
+- 通知失败不影响任务本身（`[QQ] …` 记在 `data/auto_runs/YYYY-MM-DD.log`）；发送结果记录在 `E:\workspace\qq-notify\sent.log`。
 
 ## 自我评价与概率校准（投递复盘 & 持续优化指标）
 
