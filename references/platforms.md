@@ -34,7 +34,9 @@
 - 无文字聊天（只有微信扫码沟通）→ AI 说明发不了
 - 风控：连续打开详情页约 6~11 个后会弹滑块「访问验证」（2026-12-28 起是阿里云验证码 2.0：`#WAF_NC_WRAPPER`（弹窗在详情页上）或整页「访问验证 / 别离开…请按住滑块，拖动到最右边」；把手 `#aliyunCaptcha-sliding-slider`（`.aliyunCaptcha-sliding-slider`，40×40，初始 x=轨道左+10），轨道 `#aliyunCaptcha-sliding-text-box`（整页版宽 360、详情页弹窗版宽 320），拖到最右端）。`job51_apply.py → drag_slider()` 已加这些选择器（旧 nc 选择器保留兜底）。被拦截后约 20~30 分钟会自动解除（页面又能正常打开），不用一直等
   - **坑（2026-12-28）**：新滑块是阿里云验证码 2.0，服务端有行为/轨迹校验——平滑曲线拖动（ease-out / 线性 + 抖动）会被判 `VerifyCode=F001`（风控：轨迹像机器），页面显示「验证失败，请刷新」并重置；整页「访问验证」会持续 10+ 分钟。F001 与落点无关（落点错误是 `F015`）；判定码在 `POST https://<hash>-verify.captcha-pro-open.aliyuncs.com/` 的响应 `Result.VerifyCode` 里（T001=通过）
-  - 已按公开资料（kangleyao/slider-captcha-lab、jackspeng/aliyun-slider-solve）的轨迹形态结论自写 `slider_track.py → human_drag()`：慢逼近 → 谷底犹豫（40~110ms）→ 末端甩鞭（峰值速度在行程 ~70% 处、4000~18000 px/s）→ 收尾/回拉，带 y 轴向上缓漂、0.5px 量化、静止帧、长尾 dt；落点故意多拖 5~12px 让组件钳在右端。**2026-12-28 晚首次实测：整页版两次尝试仍未通过（F001 未能确认——未挂判定码钩子），还要继续调**；失败后 `drag_slider` 会刷新页面重试一次（连续 F001 有会话粘性），再失败才刷新成新验证码交给 `wait_captcha_clear` 等用户手动拖，仍不行记 `blocked_by_captcha` 并停止本轮
+  - 已按公开资料（kangleyao/slider-captcha-lab、jackspeng/aliyun-slider-solve）的轨迹形态结论自写 `slider_track.py → human_drag()`：慢逼近 → 谷底犹豫（40~110ms）→ 末端甩鞭（峰值速度在行程 ~70% 处、4000~18000 px/s）→ 收尾/回拉，带 y 轴向上缓漂、0.5px 量化、静止帧、长尾 dt；落点故意多拖 5~12px 让组件钳在右端。**2026-12-28 19:08~19:20 实测：整页版（轨道 360 宽）连续 3 次 `VerifyCode=T001` 通过（含 `job51_apply.drag_slider` 应用内路径）；详情页弹窗版（`#WAF_NC_WRAPPER`，轨道 320 宽）19:01 拖过 1 次失败（未拿到判定码，下次遇到再确认）**。失败后 `drag_slider` 会刷新页面重试一次（连续 F001 有会话粘性），再失败才刷新成新验证码交给 `wait_captcha_clear` 等用户手动拖，仍不行记 `blocked_by_captcha` 并停止本轮
+  - 通过后页面自动跳回原详情页；WAF 随后下发 `acw_sc__v3`（约 24 分钟）和 `ssxmod_itna`/`ssxmod_itna2`（约 30 分钟）等 cookie，有效期内不再弹滑块（调试时删掉这些 cookie 可模拟过期、重新触发滑块）
+  - 判定码抓取（调试）：页面加载后注入 XHR 钩子，拦截 `/-verify\./` 响应取 `Result.VerifyCode`（T001 通过），同时写 `sessionStorage` 以便跳转后回读；调试脚本 `data/_51dbg.py`（本机调试用、未入库；`trigger`：清 WAF cookie + 连开详情页触发滑块；`drag`：直接拖当前验证码页）
 
 ## 改版自查与更新（出现 `[SKILL_UPDATE_NEEDED]` 时）
 

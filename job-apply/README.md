@@ -77,7 +77,7 @@ $py = ".venv\Scripts\python.exe"
 - **智联招聘**：详情页「立即投递」→ 选择简历弹窗「立即申请」→ 成功提示「已向对方发送简历和打招呼语」→ IM 会话页发 AI 投递说明 → 核对按钮变「已投递」。
   坑：新手引导遮罩 `im-message-entry-guide__mask` 会盖住按钮（点击前移除）；窗口窄时按钮可能在视口外（点击前 `scrollIntoView`）。
 - **前程无忧**：详情页右上「立即投递」→ 选择简历弹窗「立即申请」→ 核对；网页端无文字聊天（只有微信扫码沟通），**AI 说明发不了**。
-  风控：连开约 6~11 个详情页会弹滑块「访问验证」（2026-12-28 起换成阿里云验证码 2.0：`#WAF_NC_WRAPPER` 弹窗 / 整页「访问验证 别离开…请按住滑块，拖动到最右边」；把手 `#aliyunCaptcha-sliding-slider`、轨道 `#aliyunCaptcha-sliding-text-box`）→ 服务端有行为/轨迹校验，平滑曲线拖动会被判 `VerifyCode=F001`（风控：轨迹像机器），页面显示「验证失败，请刷新」。`job51_apply.py → drag_slider()` 改用 `slider_track.human_drag` 拟人轨迹（慢逼近 → 谷底犹豫 → 末端甩鞭 → 收尾/回拉，落点故意多拖 5~12px 钳在右端）；失败刷新页面重试一次，仍不行才 `wait_captcha_clear` 等人工，再不行记 `blocked_by_captcha` 停止本轮。**2026-12-28 晚首次实测仍未通过，待继续调**。被拦截后约 20~30 分钟自动解除。
+  风控：连开约 6~11 个详情页会弹滑块「访问验证」（2026-12-28 起换成阿里云验证码 2.0：`#WAF_NC_WRAPPER` 弹窗 / 整页「访问验证 别离开…请按住滑块，拖动到最右边」；把手 `#aliyunCaptcha-sliding-slider`、轨道 `#aliyunCaptcha-sliding-text-box`）→ 服务端有行为/轨迹校验，平滑曲线拖动会被判 `VerifyCode=F001`（风控：轨迹像机器），页面显示「验证失败，请刷新」。`job51_apply.py → drag_slider()` 改用 `slider_track.human_drag` 拟人轨迹（慢逼近 → 谷底犹豫 → 末端甩鞭 → 收尾/回拉，落点故意多拖 5~12px 钳在右端）；**2026-12-28 19:08~19:20 实测：整页版连续 3 次 `T001` 通过（含 `drag_slider` 应用内路径）；详情页弹窗版（轨道 320 宽）拖过 1 次失败，待再遇确认**。失败刷新页面重试一次，仍不行才 `wait_captcha_clear` 等人工，再不行记 `blocked_by_captcha` 停止本轮。通过后 WAF 下发 `acw_sc__v3`（约 24 分钟）/`ssxmod_itna*`（约 30 分钟）cookie，有效期内不再弹滑块；被拦截后约 20~30 分钟自动解除。
 
 ## 对方消息自动处理（`send_resumes.py`）
 
