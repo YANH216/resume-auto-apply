@@ -37,6 +37,7 @@ resume-auto-apply/
     ├── boss_search.py / boss_apply.py  # BOSS直聘
     ├── zhaopin_search.py / zhaopin_apply.py  # 智联招聘
     ├── job51_search.py / job51_apply.py      # 前程无忧
+    ├── slider_track.py        # 拟人滑块拖动轨迹（前程无忧阿里云滑块验证，用户授权下使用）
     ├── send_resumes.py        # 索要简历→发简历（每岗位一次）；单纯聊天→自动回复语（每岗位一次）；仅最近14天岗位（第 0.5 步）
     ├── sync_outcomes.py / self_eval.py       # 状态同步 + 自我评价/概率校准
     ├── auto_run.py / register_task.py        # 定时任务入口/注册

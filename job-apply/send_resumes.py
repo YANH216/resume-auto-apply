@@ -123,26 +123,28 @@ def build_auto_reply(cfg: dict | None = None) -> str:
 # ---------------------------------------------------------------- 去重 + 动作执行
 
 def _check_prev(state: dict, key: str) -> tuple[bool, bool]:
-    """返回 (resume_done, reply_done)：这个会话（已投递岗位）是否已经发过简历 / 已回复过自动回复语。
+    """返回 (resume_done, reply_done)：这个会话是否已经发过简历 / 已回复过自动回复语。
 
-    规则（用户 2026-12-27 确认）：同一个岗位从头到尾——简历只投递一次、自动回复语只回复一次。
+    规则（用户 2026-12-27 确认）：同一个会话从头到尾——简历只投递一次、自动回复语只回复一次。
+    handled 里 status 以 sent 开头 = 已发；以 skipped 开头 = 已终结（如职位已下线，不再重试）。
     """
     h = (state.get("handled") or {}).get(key)
     r = (state.get("replied") or {}).get(key)
-    resume_done = bool(h and str(h.get("status", "")).startswith("sent"))
+    resume_done = bool(h and str(h.get("status", "")).startswith(("sent", "skipped")))
     reply_done = bool(r and str(r.get("status", "")).startswith("sent"))
     return resume_done, reply_done
 
 
-def decide_actions(resume_done: bool, reply_done: bool, is_request: bool, reply_text: str) -> tuple[bool, bool]:
+def decide_actions(resume_done: bool, reply_done: bool, is_request: bool, reply_text: str,
+                   has_chat: bool = True) -> tuple[bool, bool]:
     """按用户规则决定本次动作（返回 need_resume, need_reply）：
 
-    - 对方在索要简历 → 只发简历（同一会话从头到尾只投递一次；不再发自动回复语）
-    - 对方只是聊天（不是索要简历）→ 只回复自动回复语（同一会话从头到尾只回复一次）
+    - 对方在索要简历、且这个会话还没发过简历 → 只发简历（同一会话从头到尾只投递一次）
+    - 没有待处理的索要（或简历已发过），且对方有纯聊天消息 → 回复自动回复语（同一会话从头到尾只回复一次）
     """
-    if is_request:
-        return (not resume_done), False
-    return False, bool(reply_text) and not reply_done
+    if is_request and not resume_done:
+        return True, False
+    return False, bool(reply_text) and not reply_done and bool(has_chat)
 
 
 def _fmt_actions(acts: dict) -> str:
@@ -153,6 +155,8 @@ def _fmt_actions(acts: dict) -> str:
         parts.append("将发送简历")
     elif rs.startswith("sent"):
         parts.append("简历已发送")
+    elif rs == "closed":
+        parts.append(f"无法发送简历（{r.get('detail', '')}）")
     elif rs in ("failed", "partial"):
         parts.append(f"简历发送失败（{r.get('detail', '')}）")
     q = acts.get("reply") or {}
@@ -188,6 +192,10 @@ def _process_actions(base: dict, state: dict, submit: bool,
             state["handled"][key] = {"sig": sig, "at": ts, "status": status,
                                      "text": (base.get("request_text") or "")[:120]}
             _mark_applied_field(key, resume_sent_at=ts, resume_sent_to_request=True)
+        elif status == "closed":
+            # 职位已下线/删除，平台不让发 → 记成终结状态，以后不再重试
+            state["handled"][key] = {"sig": sig, "at": ts, "status": "skipped_job_closed",
+                                     "text": (base.get("request_text") or "")[:120]}
     if acts["reply"]["status"] == "pending":
         ok = bool(send_text_fn(reply_text))
         acts["reply"] = {"status": "sent" if ok else "failed",
@@ -195,11 +203,13 @@ def _process_actions(base: dict, state: dict, submit: bool,
         if ok:
             state["replied"][key] = {"sig": sig, "at": ts, "status": "sent", "text": reply_text[:120]}
             _mark_applied_field(key, auto_reply_at=ts)
-    sts = [a["status"] for a in acts.values() if a["status"] not in ("already_handled", "not_needed", "disabled")]
+    sts = [a["status"] for a in acts.values() if a["status"] not in ("already_handled", "not_needed", "disabled", "closed")]
     if sts and all(str(s).startswith("sent") for s in sts):
         status = "sent"
     elif any(str(s).startswith("sent") for s in sts):
         status = "partial"
+    elif str(acts["resume"].get("status")) == "closed":
+        status = "skipped_job_closed"
     else:
         status = "failed"
     res = {**base, "actions": acts, "status": status}
@@ -461,7 +471,19 @@ def boss_send_resume(c) -> tuple[str, str]:
         c.cmd("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
         return "failed", "账号未上传附件简历（弹出上传框），跳过"
     if not panel.get("panel"):
-        return "failed", "点击「发简历」后没有出现确认弹窗"
+        # 对方发过「求简历」卡片时，点「发简历」会直接发送（不弹确认框）→ 轮询看是否出现「附件简历已发送给Boss」等消息
+        deadline = time.time() + 6
+        after = before
+        while time.time() < deadline:
+            after = c.js(BOSS_MSG_JS) or []
+            new = after[n_before:]
+            if any(("简历" in (m.get("all") or "")) or ("已发送" in (m.get("all") or "")) for m in new):
+                break
+            time.sleep(0.8)
+        new = after[n_before:]
+        if any(("简历" in (m.get("all") or "")) or ("已发送" in (m.get("all") or "")) for m in new):
+            return "sent", "已直接发送简历（对方有求简历卡片时无需确认弹窗；对话出现「附件简历已发送给Boss」消息）"
+        return "failed", "点击「发简历」后既没有确认弹窗，也没有发送成功"
 
     ok_pos = c.js(r"""(() => {
       const p = [...document.querySelectorAll('.panel-resume')].find(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
@@ -616,7 +638,9 @@ def process_boss(submit: bool, only_jobs: set[str], state: dict, reply_text: str
             if not text_msgs and not card_reqs:
                 continue
             req_msgs = [m for m in text_msgs if is_resume_request(m.get("text") or "")]
+            chat_msgs = [m for m in text_msgs if not is_resume_request(m.get("text") or "")]
             is_req = bool(req_msgs or card_reqs)
+            has_chat = bool(chat_msgs)
             last_text = (text_msgs[-1].get("text") if text_msgs else card_reqs[-1].get("cardText")) or ""
             last_text = last_text[:200]
             key = f"boss:conv:{cv.get('company') or ''}|{cv.get('name') or ''}"
@@ -630,9 +654,9 @@ def process_boss(submit: bool, only_jobs: set[str], state: dict, reply_text: str
                 "mode": "submit" if submit else "dry_run",
             }
             resume_done, reply_done = _check_prev(state, key)
-            need_resume, need_reply = decide_actions(resume_done, reply_done, is_req, reply_text)
+            need_resume, need_reply = decide_actions(resume_done, reply_done, is_req, reply_text, has_chat)
             if not need_resume and not need_reply:
-                why = "简历已投递过（只投一次）" if is_req else ("自动回复已发过（只回一次）" if reply_done else "无需处理")
+                why = "简历已投递过（只投一次）" if (is_req and resume_done) else ("自动回复已发过（只回一次）" if reply_done else "无需处理")
                 print(f"[resume][BOSS直聘] {cv.get('name')}｜{cv.get('company')}：{why} → 跳过（{last_text[:40]}）")
                 continue
             res = _process_actions(
@@ -891,7 +915,9 @@ def process_liepin(submit: bool, only_jobs: set[str], state: dict, reply_text: s
             if not any_msgs:
                 continue
             req_msgs = [m for m in any_msgs if is_resume_request(m.get("text") or "")]
+            chat_msgs = [m for m in any_msgs if not is_resume_request(m.get("text") or "")]
             is_req = bool(req_msgs)
+            has_chat = bool(chat_msgs)
             last_text = (any_msgs[-1].get("text") or "")[:200]
             conv_id = ct.get("toImid") or f"{ct.get('sub') or ''}|{ct.get('name') or ''}"
             key = f"liepin:conv:{conv_id}"
@@ -905,9 +931,9 @@ def process_liepin(submit: bool, only_jobs: set[str], state: dict, reply_text: s
                 "mode": "submit" if submit else "dry_run",
             }
             resume_done, reply_done = _check_prev(state, key)
-            need_resume, need_reply = decide_actions(resume_done, reply_done, is_req, reply_text)
+            need_resume, need_reply = decide_actions(resume_done, reply_done, is_req, reply_text, has_chat)
             if not need_resume and not need_reply:
-                why = "简历已投递过（只投一次）" if is_req else ("自动回复已发过（只回一次）" if reply_done else "无需处理")
+                why = "简历已投递过（只投一次）" if (is_req and resume_done) else ("自动回复已发过（只回一次）" if reply_done else "无需处理")
                 print(f"[resume][猎聘] {ct.get('name')}｜{ct.get('sub') or ''}：{why} → 跳过（{last_text[:40]}）")
                 continue
             res = _process_actions(
@@ -970,6 +996,23 @@ ZHAOPIN_CHAT_JS = r"""
   return {header, bubbles, url: location.href};
 })()
 """
+
+
+def _zhaopin_close_dialog(c) -> bool:
+    """关掉可能残留的智联弹窗（如「请选择要发送的简历」/「该职位已下线」），否则遮罩会挡住会话点击。"""
+    try:
+        closed = c.js(r"""(() => {
+          const ds = [...document.querySelectorAll('.im-dialog')].filter(x => { const r = x.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+          if (!ds.length) return false;
+          const b = ds[ds.length - 1].querySelector('.im-dialog__close');
+          if (b) { b.click(); return true; }
+          return false;
+        })()""")
+        if closed:
+            time.sleep(0.4)
+        return bool(closed)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _zhaopin_click_session(c, idx: int) -> bool:
@@ -1103,6 +1146,18 @@ def zhaopin_send_resume(c, req_idx: int | None) -> tuple[str, str]:
             return "sent", "已发送简历（对话里出现简历消息）"
         if len(bubbles) > n_before:
             return "sent_unverified", "对话新增了消息（未识别到简历卡片）"
+        # 职位已下线/删除 → 弹窗提示「该职位已下线或删除」，平台不允许发送 → 关掉弹窗并记为终结
+        try:
+            body_t = c.body_text()
+        except Exception:  # noqa: BLE001
+            body_t = ""
+        if any(k in body_t for k in ("该职位已下线", "已下线或删除", "职位已关闭", "职位不存在")):
+            try:
+                c.js("(() => { const b = document.querySelector('.im-dialog__close'); if (b) b.click(); return !!b; })()")
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.5)
+            return "closed", "该职位已下线或删除，平台不允许发送简历"
         # 索要卡片：同意后卡片会变成「已同意」（.im-msg-11__processed--agree），不一定会新增消息气泡
         if req_idx is not None and req_idx < len(bubbles) and bubbles[req_idx].get("agreed"):
             return "sent", "已同意对方的简历请求（卡片状态变为「已同意」，平台已发送简历）"
@@ -1197,21 +1252,37 @@ def process_zhaopin(submit: bool, only_jobs: set[str], state: dict, reply_text: 
                 continue
             if not _is_recent(sv.get("time") or "", days, now):
                 continue
+            _zhaopin_close_dialog(c)  # 之前失败留下的弹窗遮罩会让会话点击失效（还停在旧会话）
             if not _zhaopin_click_session(c, sv["idx"]):
                 continue
             if not c.wait_for("!!document.querySelector('.im-main-panel__timeline')", timeout=10):
                 continue
-            time.sleep(2.0)
-            chat = c.js(ZHAOPIN_CHAT_JS) or {"bubbles": [], "header": {}}
+            # 等会话真正切过去：header 姓名和列表里的姓名对上（否则读到的还是上一个会话的内容）
+            chat = None
+            want_name = norm(sv.get("name") or "")
+            for _ in range(12):
+                time.sleep(0.7)
+                ch = c.js(ZHAOPIN_CHAT_JS) or {"bubbles": [], "header": {}}
+                got_name = norm((ch.get("header") or {}).get("name") or "")
+                chat = ch
+                if not want_name or not got_name or want_name in got_name or got_name in want_name:
+                    break
+            else:
+                print(f"[resume][智联招聘] {sv.get('name')}｜{sv.get('company')}：会话没有切过去，跳过")
+                continue
+            time.sleep(0.8)
+            chat = c.js(ZHAOPIN_CHAT_JS) or chat or {"bubbles": [], "header": {}}
             bubbles = chat.get("bubbles") or []
             last_self = max([b["i"] for b in bubbles if b.get("self")], default=-1)
             tail = [b for b in bubbles if not b.get("self") and b["i"] > last_self]
             card_reqs = [b for b in tail if b.get("reqCard") and b.get("hasAgree") and "简历" in (b.get("reqText") or "")]
             text_msgs = [b for b in tail if (b.get("text") or "").strip() and not b.get("reqCard")]
             text_reqs = [b for b in text_msgs if is_resume_request(b.get("text") or "")]
+            chat_msgs = [b for b in text_msgs if not is_resume_request(b.get("text") or "")]
             if not text_msgs and not card_reqs:
                 continue
             is_req = bool(card_reqs or text_reqs)
+            has_chat = bool(chat_msgs)
             req_idx = card_reqs[-1]["i"] if card_reqs else None
             req_text = (card_reqs[-1].get("reqText") if card_reqs else
                         (text_reqs[-1].get("text") if text_reqs else text_msgs[-1].get("text"))) or ""
@@ -1230,9 +1301,9 @@ def process_zhaopin(submit: bool, only_jobs: set[str], state: dict, reply_text: 
                 "mode": "submit" if submit else "dry_run",
             }
             resume_done, reply_done = _check_prev(state, key)
-            need_resume, need_reply = decide_actions(resume_done, reply_done, is_req, reply_text)
+            need_resume, need_reply = decide_actions(resume_done, reply_done, is_req, reply_text, has_chat)
             if not need_resume and not need_reply:
-                why = "简历已投递过（只投一次）" if is_req else ("自动回复已发过（只回一次）" if reply_done else "无需处理")
+                why = "简历已投递过（只投一次）" if (is_req and resume_done) else ("自动回复已发过（只回一次）" if reply_done else "无需处理")
                 print(f"[resume][智联招聘] {sv.get('name')}｜{sv.get('company')}：{why} → 跳过（{req_text[:40]}）")
                 continue
             res = _process_actions(

@@ -31,6 +31,7 @@ from datetime import datetime
 
 import core
 import rules
+import slider_track
 from job51_search import normalize_salary
 
 JOBS_FILE = core.DATA_DIR / "jobs_job51.json"
@@ -167,10 +168,14 @@ def is_captcha_page(c) -> bool:
 def drag_slider(c) -> bool:
     """51job 弹出滑块访问验证时，用鼠标拖动滑块通过（用户已授权由脚本代拖）。返回是否通过。
 
-    51job 当前的「访问验证」是阿里云滑块（DOM：`#WAF_NC_WRAPPER` →
-    `#aliyunCaptcha-sliding-wrapper` → `#aliyunCaptcha-sliding-slider` 圆角方块把手 × 40px，
-    `#aliyunCaptcha-sliding-text-box` 是轨道，宽 320px）。把把手从轨道左端拖到轨道最右端即可。
-    旧版 nc 滑块（`.btn_slide` / `#nc_1_n1z` 等）选择器保留兜底。
+    51job 当前的「访问验证」是阿里云滑块（DOM：`#aliyunCaptcha-sliding-wrapper` →
+    `#aliyunCaptcha-sliding-slider` 圆角方块把手 40×40，
+    `#aliyunCaptcha-sliding-text-box` 是轨道，宽 360px）。把把手从轨道左端拖到轨道最右端即可。
+
+    2026-12-28：平滑的 ease-out 拖动被服务端判 `VerifyCode=F001`（风控：轨迹像机器）。
+    改用 slider_track.human_drag 的拟人轨迹（慢逼近 → 谷底犹豫 → 末端甩鞭 → 收尾/回拉，
+    落点故意多拖几像素让组件钳在右端）。失败后先刷新页面拿一张新验证码再试（连续 F001 有会话粘性）。
+    旧版 nc 滑块（`.btn_slide` / `#nc_1_n1z` 等）选择器保留兜底（走原来的平滑拖动）。
     """
     for _attempt in range(2):
         pos = c.js(
@@ -194,9 +199,9 @@ def drag_slider(c) -> bool:
                 if (!track) track = el.closest('[class*=scale], [class*=track], [class*=slider]');
                 if (track === el) track = null;
                 const tr = track ? track.getBoundingClientRect() : null;
-                const tx = tr ? tr.right - r.width / 2 - 1 : Math.min(window.innerWidth - 10, r.x + 260);
+                const tx = tr ? tr.right - r.width / 2 : Math.min(window.innerWidth - 10, r.x + 260);
                 return {x: r.x + r.width / 2, y: r.y + r.height / 2, tx, ty: r.y + r.height / 2,
-                        cls: String(el.id || el.className).slice(0, 50)};
+                        w: r.width, aliyun: isAliyun, cls: String(el.id || el.className).slice(0, 50)};
               }
               return null;
             })()
@@ -204,21 +209,55 @@ def drag_slider(c) -> bool:
         )
         if not pos:
             print("[WARN] 找不到滑块把手")
-            return False
-        print(f"[INFO] 检测到滑块验证，自动拖动通过（{pos.get('cls', '')}）…")
-        c.mouse_drag(pos["x"], pos["y"], pos["tx"], pos["ty"], steps=36, step_delay=0.02)
-        time.sleep(2.0)
-        if not is_captcha_page(c):
-            return True
+            return not is_captcha_page(c)
+        if pos.get("aliyun"):
+            # 拖到最右：把手中心目标 = 轨道 right - 把手宽/2；再故意多拖 5~12px（组件会钳在右端）
+            total_dx = (pos["tx"] - pos["x"]) + random.uniform(5.0, 12.0)
+            print(f"[INFO] 检测到滑块验证（{pos.get('cls', '')}），拟人轨迹自动拖动 {total_dx:.0f}px…")
+            try:
+                info = slider_track.human_drag(c, pos["x"], pos["y"], total_dx)
+                print(f"[INFO] 轨迹：{info.get('events')} 帧 / {info.get('ms')} ms / dx={info.get('dx')}")
+            except Exception as exc:  # noqa: BLE001
+                print(f"[WARN] 滑块拖动异常：{str(exc)[:120]}")
+            # 等判定：通过后页面会自动跳回原页面
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                time.sleep(0.6)
+                if not is_captcha_page(c):
+                    time.sleep(1.0)
+                    return True
+        else:
+            print(f"[INFO] 检测到滑块验证，自动拖动通过（{pos.get('cls', '')}）…")
+            c.mouse_drag(pos["x"], pos["y"], pos["tx"], pos["ty"], steps=36, step_delay=0.02)
+            time.sleep(2.0)
+            if not is_captcha_page(c):
+                return True
+        # 失败：刷新页面拿一张新验证码再试（验证失败后组件停在 fail 态，不刷新拖不了）
+        if _attempt == 0:
+            print("[WARN] 滑块未通过，刷新页面重试一次…")
+            try:
+                cur = c.url()
+                if cur.startswith("http"):
+                    c.goto(cur, wait=3.0)
+                    c.wait_for("!!document.querySelector('#aliyunCaptcha-sliding-slider')", timeout=15)
+                    time.sleep(1.2)
+            except Exception:  # noqa: BLE001
+                pass
+    if is_captcha_page(c):
+        # 交给用户手动拖之前也先刷新成一张新验证码，否则 fail 态下拖了也没用
+        try:
+            cur = c.url()
+            if cur.startswith("http"):
+                c.goto(cur, wait=3.0)
+        except Exception:  # noqa: BLE001
+            pass
     return not is_captcha_page(c)
 
 
 def pass_captcha(c, wait_s: float) -> bool:
     """先尝试自动拖滑块；不行再等用户手动拖。"""
-    for _ in range(2):
-        if drag_slider(c):
-            return True
-        time.sleep(1.0)
+    if drag_slider(c):
+        return True
     return wait_captcha_clear(c, wait_s)
 
 

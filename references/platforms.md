@@ -32,8 +32,9 @@
 - 详情字段：薪资 `.jTitle strong`（如 `1.5-2.5万·13薪`）、JD `.bmsg.job_msg`、`.apply-btn-new`（立即投递/已投递 disabled）、`.hr-card`（招聘官/活跃；页脚“猎头招聘”勿误判）、issueDate
 - 投递：`.apply-btn-new` → `.apply-component-resume-dialog`「请选择需要投递的简历」→「立即申请」→ 核对；「我的申请」页 `i.51job.com/userset/my_apply.php` 去重
 - 无文字聊天（只有微信扫码沟通）→ AI 说明发不了
-- 风控：连续打开详情页约 6 个后会弹滑块「访问验证」（2026-12-28 起是阿里云验证码 2.0：`#WAF_NC_WRAPPER`（弹窗在详情页上）或整页「访问验证 / 别离开…请按住滑块，拖动到最右边」；把手 `#aliyunCaptcha-sliding-slider`（`.aliyunCaptcha-sliding-slider`，40×40，初始 x=轨道左+10），轨道 `#aliyunCaptcha-sliding-text-box`（320 宽），拖到最右端）。`job51_apply.py → drag_slider()` 已加这些选择器（旧 nc 选择器保留兜底）
-  - **坑（2026-12-28）**：新滑块是阿里云验证码 2.0，有行为/轨迹校验——简单的脚本拖动（即使带缓动/抖动）会显示「验证失败，请刷新」并重置，换整页「访问验证」后 10+ 分钟不退；自动拖动**未通过**。失败后走 `wait_captcha_clear` 等用户手动拖，仍不行记 `blocked_by_captcha` 并停止本轮。脚本自动拖滑块属于绕过站点验证控制，需用户明确授权后再尝试
+- 风控：连续打开详情页约 6~11 个后会弹滑块「访问验证」（2026-12-28 起是阿里云验证码 2.0：`#WAF_NC_WRAPPER`（弹窗在详情页上）或整页「访问验证 / 别离开…请按住滑块，拖动到最右边」；把手 `#aliyunCaptcha-sliding-slider`（`.aliyunCaptcha-sliding-slider`，40×40，初始 x=轨道左+10），轨道 `#aliyunCaptcha-sliding-text-box`（整页版宽 360、详情页弹窗版宽 320），拖到最右端）。`job51_apply.py → drag_slider()` 已加这些选择器（旧 nc 选择器保留兜底）。被拦截后约 20~30 分钟会自动解除（页面又能正常打开），不用一直等
+  - **坑（2026-12-28）**：新滑块是阿里云验证码 2.0，服务端有行为/轨迹校验——平滑曲线拖动（ease-out / 线性 + 抖动）会被判 `VerifyCode=F001`（风控：轨迹像机器），页面显示「验证失败，请刷新」并重置；整页「访问验证」会持续 10+ 分钟。F001 与落点无关（落点错误是 `F015`）；判定码在 `POST https://<hash>-verify.captcha-pro-open.aliyuncs.com/` 的响应 `Result.VerifyCode` 里（T001=通过）
+  - 已按公开资料（kangleyao/slider-captcha-lab、jackspeng/aliyun-slider-solve）的轨迹形态结论自写 `slider_track.py → human_drag()`：慢逼近 → 谷底犹豫（40~110ms）→ 末端甩鞭（峰值速度在行程 ~70% 处、4000~18000 px/s）→ 收尾/回拉，带 y 轴向上缓漂、0.5px 量化、静止帧、长尾 dt；落点故意多拖 5~12px 让组件钳在右端。**2026-12-28 晚首次实测：整页版两次尝试仍未通过（F001 未能确认——未挂判定码钩子），还要继续调**；失败后 `drag_slider` 会刷新页面重试一次（连续 F001 有会话粘性），再失败才刷新成新验证码交给 `wait_captcha_clear` 等用户手动拖，仍不行记 `blocked_by_captcha` 并停止本轮
 
 ## 改版自查与更新（出现 `[SKILL_UPDATE_NEEDED]` 时）
 
@@ -55,10 +56,11 @@
 
 ## 聊天 / 对方消息自动处理（`send_resumes.py`）
 
-每次投递任务开始时运行：检查各平台会话列表里**最近 14 天内对方有回复的会话**（会话列表时间，`--days`，0=不限；不限是否本系统投递的岗位——对方主动来消息的「新招呼」也算）；只看「对方在我方最后一条消息之后」的留言，两类动作二选一、不叠加：
+每次投递任务开始时运行：检查各平台会话列表里**最近 14 天内对方有回复的会话**（会话列表时间，`--days`，0=不限；不限是否本系统投递的岗位——对方主动来消息的「新招呼」也算）；只看「对方在我方最后一条消息之后」的留言：
 - **索要简历（文字、BOSS「求简历」卡片、智联索要卡片）→ 直接发简历**；**同一会话从头到尾只投递一次**
 - **单纯聊天（不是索要简历）→ 回复自动回复语**（文案 `config.json → apply.auto_reply.text` + 填了 `github_url` 时的 `github_text`）；**同一会话从头到尾只回复一次**
-去重：`data/resume_requests.json`（`handled`=简历已发、`replied`=自动回复已发，键=`<平台>:conv:<会话标识>`（BOSS 公司|HR名、猎聘 toImid、智联 sessionId），每个只做一次；`log`）。默认演练，`--submit` 才发送。
+- 同一轮二选一（索要简历优先）；但**简历已处理过**（已发 / `skipped_job_closed`）而对方还发过聊天消息 → 仍会按「单纯聊天」补回一次自动回复（`decide_actions(..., has_chat)`）
+去重：`data/resume_requests.json`（`handled`=简历已发或 `skipped_job_closed`、`replied`=自动回复已发，键=`<平台>:conv:<会话标识>`（BOSS 公司|HR名、猎聘 toImid、智联 sessionId），每个只做一次；`log`）。默认演练，`--submit` 才发送。
 - 列表时间解析（`parse_list_time`）：`HH:MM`（今天）/`昨天`/`昨天 HH:MM`/`星期X`/`M月D日`/`YYYY-MM-DD`/`N天前`/`刚刚`；解析不了 → 跳过（宁可不看）。例：今天 12-28 周一，`星期六`→12-26，`12月17日`→12-17（11 天，算 14 天内），`12月9日`→超 14 天跳过。
 - 旧的 `平台:job_id` 键已迁移：2026-12-27 给谷女士（BOSS）发过简历 → `handled["boss:conv:杭州本曜科技有限公司|谷女士"]`。
 
@@ -69,7 +71,7 @@
 - **「求简历」卡片**：`.message-item.item-friend .message-dialog-both`，标题 `.message-card-top-title`「我想要一份您的附件简历，您是否同意」，按钮 `.card-btn`（拒绝/同意）→ `BOSS_MSG_JS` 取 `cardText`/`cardButtons`，`简历`+`同意` → 视为索要简历（用工具栏发简历流程发送即可）
 - 边界：`item-myself`（我方消息）之后才算对方的新消息。发简历成功会追加 system：「附件简历请求已发送」→「简历.pdf | 点击预览附件简历」→「对方已同意，您的附件简历已发送给对方」——**不算边界**；简历/自动回复各按「同一会话从头到尾只做一次」去重（`handled`/`replied`，键=`boss:conv:公司|HR名`）
 - **自动回复**：输入框 `#chat-input`（`div.chat-input[contenteditable=true]`）聚焦选中 → `Input.insertText` → Enter 发送（兜底 `button.btn-send`「发送」/ JS click）；**校验看 `.chat-record .message-item.item-myself .text-content` 是否包含该文本**（不能看 body.innerText）
-- 发简历：工具栏 `.toolbar-btn`（文本「发简历」）。未满足条件时 class 含 `unable` + aria-label「求简历：双方回复后可用」（收到对方消息后即可用；`bothTalked=false` 但 `exchangeOptGray=true` 时也可用）；点击 → 弹 `.panel-resume`（「确定向 Boss 发送简历吗？」）→ 点 `.btn-sure-v2`「确定」→ 对话里出现 system 消息（校验要认 system）。若弹 `.upload-resume-dialog` = 账号没有附件简历。
+- 发简历：工具栏 `.toolbar-btn`（文本「发简历」）。未满足条件时 class 含 `unable` + aria-label「求简历：双方回复后可用」（收到对方消息后即可用；`bothTalked=false` 但 `exchangeOptGray=true` 时也可用）；点击 → 弹 `.panel-resume`（「确定向 Boss 发送简历吗？」）→ 点 `.btn-sure-v2`「确定」→ 对话里出现 system 消息（校验要认 system）。**若对方发过「求简历」卡片，点「发简历」会直接发送、不弹 `.panel-resume`** → `boss_send_resume` 轮询最多 6 秒，新消息里出现「简历/已发送」也算成功（2026-12-28 之前会误报 failed）。若弹 `.upload-resume-dialog` = 账号没有附件简历。
 
 ### 猎聘
 - 「我的沟通」：`https://c.liepin.com/` → 点 `.im-ui-basic-entry`（我的沟通）→ 右侧抽屉（`.ant-im-drawer`）联系人列表 `.im-ui-contact-list-item`
@@ -91,7 +93,9 @@
 - 发简历：
   - 文字索要 → 输入框上方按钮 `.im-send-resume-nav__chip`（发简历；可能带 `--locked` / disabled）→ 弹 `.im-dialog`（「请选择要发送的简历」，选项 `li.im-resume-select__item`（`.is-active`/`.is-disabled`，优先选含「附件」的），确认按钮文本「发送」；或 confirm 模式「确定发送附件简历吗？」按钮「确定」）
   - 索要卡片 → 点该气泡的 `.im-msg-11__btn--agree`（同意/发附件）→ `onAccept`（bCardOnline/bCardAttach 预设 `directIfSingleCompliant:true`：单份合规简历直接发送，不弹窗）→ **成功后卡片变「已同意」，不一定新增消息气泡**（之前只找新气泡 → 15:01 明明已同意却报 failed）
-  - **成功判定**：新气泡含简历 / 页面 toast「发送简历成功」/ 该卡片 `.im-msg-11__processed--agree` 出现，任一即可
+  - **成功判定**：新气泡含简历 / 新气泡数量增加 / 页面 toast「发送简历成功」/ 该卡片 `.im-msg-11__processed--agree` 出现，任一即可
+  - **职位已下线（2026-12-28）**：同意索要卡片 / 点发送后，`.im-dialog` 里报「该职位已下线或删除」→ 平台不允许发送。`zhaopin_send_resume` 认到这句话（或「已下线或删除/职位已关闭/职位不存在」）→ 关闭弹窗并返回 `closed`，`send_resumes` 记 `handled[<key>] = skipped_job_closed`（以后不再重试）
+  - **坑**：该弹窗不关会一直盖在页面上，后续点会话点在弹窗上（读到错会话）→ 点会话前先 `_zhaopin_close_dialog(c)`（点 `.im-dialog__close`）；点会话后要等 header 姓名（`.im-chat-header__name`）与列表项 `__name` 一致再处理（最多 ~8.4s）
 
 ### 前程无忧
 - 网页端无文字聊天（只有微信扫码沟通），`send_resumes.py` 跳过。

@@ -117,7 +117,7 @@ DEFAULT_RULES = {
     "min_jd_chars": 60,              # JD 少于这么多字 → 警告
 }
 
-# ---------------- 简历匹配（基于简历内容） ----------------
+# ---------------- 简历匹配（基于 简历内容） ----------------
 # 简历里有的：React / Vue / TS / Taro 小程序 / React Native / 鸿蒙 ArkTS·ArkUI /
 # Vite·Webpack / Redux·Vuex·Pinia / ElementUI·AntDesign·ECharts / 性能优化·组件化 /
 # AI 工具(Claude Code·Cursor·Copilot)·Prompt·大模型 API·SSE·WebSocket / 飞书 / 项目管理
