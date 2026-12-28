@@ -311,6 +311,8 @@ def run_intervention(ctx: dict, problems: list[dict], cfg: dict, log: _Log) -> d
     """启动一次无头 Claude Code 介入：诊断 → 修复 → 复跑；全程写日志（当天日志 + jsonl + md 报告）。"""
     timeout = int(cfg.get("timeout_seconds") or 900)
     budget = cfg.get("max_budget_usd")
+    if budget is None:
+        budget = 0.5  # 美元；单次介入的 API 花费上限
     prompt = build_intervention_prompt(ctx, problems, cfg)
     exe = _claude_exe(cfg)
     cmd = [

@@ -43,7 +43,7 @@
     "enabled": true,
     "claude_cmd": "claude",
     "timeout_seconds": 900,
-    "max_budget_usd": 3.0,
+    "max_budget_usd": 0.5,
     "permission_mode": "acceptEdits",
     "allowed_tools": "Read,Edit,Write,Glob,Grep,Bash"
   }
