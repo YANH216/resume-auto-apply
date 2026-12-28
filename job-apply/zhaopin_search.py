@@ -4,7 +4,7 @@
 用法:
     .venv\\Scripts\\python.exe -X utf8 zhaopin_search.py
     .venv\\Scripts\\python.exe -X utf8 zhaopin_search.py --pages 2
-    .venv\\Scripts\\python.exe -X utf8 zhaopin_search.py --city 653 --keyword 前端开发
+    .venv\\Scripts\\python.exe -X utf8 zhaopin_search.py --city <城市码> --keyword <关键词>
 
 输出:
     data/jobs_zhaopin.json      岗位卡片 + 预筛判定 + 分数
@@ -15,8 +15,8 @@
   往下滚动会自动加载下一页（每页 20 条）；&p=2 这种 URL 参数无效。
 - 每条岗位的完整数据挂在左侧 .job-card 的 Vue 实例上（card.__vue__.$props.job），
   JobListPanel 的 $props.list 是已加载的全部岗位（含已加载的后续页）。
-- 城市码（jl）：杭州 653、南京 635、海口 799（来自 zhaopin.com/citymap 的城市 code，
-  已验证标题为「海口热门职位招聘」且结果城市均为海口；海南省级码 550 是全省）。
+- 城市码（jl）：在 config.json → zhaopin_cities 里配置（{"城市名": "城市码"}，可从 zhaopin.com/search 页
+  URL 的 jl 参数或 citymap 里查；省级码与市级码不同）。
 - 列表页 salary60 有「1.6-2万」「1-1.5万·14薪」「7000-14000元」几种写法；
   rules.parse_salary 不认「元」，这里统一把「元」换算成 K 形式（原始值保留在 salary_raw）。
 """
@@ -39,12 +39,16 @@ CONFIG_FILE = core.ROOT / "config.json"
 JOBS_FILE = core.DATA_DIR / "jobs_zhaopin.json"
 CAND_FILE = core.DATA_DIR / "candidates_zhaopin.md"
 
-# 智联搜索页城市码（jl）：名称 -> code
-ZHAOPIN_CITIES = [
-    ("杭州", "653"),
-    ("南京", "635"),
-    ("海口", "799"),
-]
+# 智联搜索页城市码（jl）：来自 config.json → zhaopin_cities（{"城市名": "城市码"} 或 [[名称, code], ...]）
+
+
+def resolve_cities(cfg: dict) -> list[tuple[str, str]]:
+    zc = cfg.get("zhaopin_cities") or {}
+    if isinstance(zc, dict):
+        return [(str(k), str(v)) for k, v in zc.items()]
+    if isinstance(zc, list):
+        return [(str(x[0]), str(x[1])) for x in zc if isinstance(x, (list, tuple)) and len(x) >= 2]
+    return []
 
 PAGE_SIZE = 20
 
@@ -334,13 +338,17 @@ def main() -> int:
     parser.add_argument("--keyword", action="append", default=None, help="覆盖 config 里的 keywords，可重复")
     parser.add_argument("--pages", type=int, default=None,
                         help=f"每个关键词每个城市抓几页（每页 20 条，默认 {DEFAULT_PAGES}；也可用 config 的 zhaopin_pages）")
-    parser.add_argument("--city", action="append", default=None, help="只抓指定城市码（可重复），默认 杭州/南京/海口")
+    parser.add_argument("--city", action="append", default=None, help="只抓指定城市码/城市名（可重复），默认用 config.json → zhaopin_cities")
     args = parser.parse_args()
 
     cfg = load_config()
     keywords = args.keyword or cfg["keywords"]
     pages = args.pages or cfg.get("zhaopin_pages") or DEFAULT_PAGES
-    cities = [c for c in ZHAOPIN_CITIES if not args.city or c[1] in args.city]
+    all_cities = resolve_cities(cfg)
+    cities = [c for c in all_cities if not args.city or c[1] in args.city or c[0] in args.city]
+    if not cities:
+        print("[WARN] config.json 没有配置 zhaopin_cities（智联城市码），跳过智联搜索")
+        return 1
 
     cards: list[dict] = []
     for (city_label, city_code) in cities:
@@ -379,7 +387,7 @@ def main() -> int:
     for jid, job in best.items():
         ev = rules.evaluate(job, cfg.get("rules"), card_level=True)
         job.update(ev)
-        job["score"] = rules.relevance_score(job)
+        job["score"] = rules.relevance_score(job, cfg.get("rules"))
         job["keywords"] = kw_map.get(jid, [])
         job["applied_before"] = jid in applied_ids or bool(job.get("platform_applied"))
         jobs.append(job)

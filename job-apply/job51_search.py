@@ -2,12 +2,12 @@
 """前程无忧(51job) 搜索 + 卡片级预筛。
 
 新版搜索页：https://we.51job.com/pc/search?keyword=<kw>&jobArea=<城市码>（SPA，接口渲染）
-城市码（已实测）：杭州=080200｜南京=070200｜海口=100200
+城市码（jobArea）：在 config.json → job51_cities 里配置（可从 51job 搜索页 URL 的 jobArea 参数查）
 详情页：https://jobs.51job.com/all/<jobId>.html（服务端渲染，直接可用）
 
 用法:
     .venv\\Scripts\\python.exe -X utf8 job51_search.py
-    .venv\\Scripts\\python.exe -X utf8 job51_search.py --keyword 前端开发 --city 080200
+    .venv\\Scripts\\python.exe -X utf8 job51_search.py --keyword <关键词> --city <城市码>
 
 输出:
     data/jobs_job51.json      岗位卡片 + 预筛判定 + 分数
@@ -32,9 +32,14 @@ CONFIG_FILE = core.ROOT / "config.json"
 JOBS_FILE = core.DATA_DIR / "jobs_job51.json"
 CAND_FILE = core.DATA_DIR / "candidates_job51.md"
 
-# 51job 新版搜索 jobArea 城市码
-CITY_CODES = {"杭州": "080200", "南京": "070200", "海口": "100200"}
-DEFAULT_CITY_CODES = ["080200", "070200", "100200"]
+# 51job 新版搜索 jobArea 城市码：来自 config.json → job51_cities（list[str]，或 {"城市名": "城市码"}）
+
+
+def resolve_cities(cfg: dict) -> list[str]:
+    c = cfg.get("job51_cities")
+    if isinstance(c, dict):
+        return [str(v) for v in c.values()]
+    return [str(x) for x in (c or [])]
 
 CARD_JS = r"""
 (() => [...document.querySelectorAll('.joblist-item')].map(el => {
@@ -172,9 +177,9 @@ def write_markdown(jobs: list[dict], cities: list[str]) -> None:
         f"# 前程无忧(51job) 岗位筛选结果（{now}）",
         "",
         f"- 共 {len(jobs)} 个岗位：✅ 可投 {len(ok)}｜⚠️ 待定 {len(warn)}｜❌ 排除 {len(exc)}",
-        f"- 搜索城市码：{'、'.join(cities)}（杭州=080200｜南京=070200｜海口=100200）；排序：最新优先（sortType=1）",
+        f"- 搜索城市码：{'、'.join(cities)}；排序：最新优先（sortType=1）",
         "- 卡片级预筛：`rules.evaluate(..., card_level=True)` 只查标题方向/公司名/广告位；"
-        "**薪资下限（杭州13K/南京12K/海口12K）、13薪及以上、发布时间、活跃度、JD 外包词与简历匹配**"
+        "**薪资下限（按 profile.json 的期望薪资 / config.json）、13薪及以上、发布时间、活跃度、JD 外包词与简历匹配**"
         "都在详情页由 job51_apply.py 复核（51job 卡片上薪资含「·13薪/·14薪」标注，可先看个大概）。",
         "",
         "## ✅ 可投（卡片级通过，按相关度排序）",
@@ -214,7 +219,7 @@ def main() -> int:
     parser.add_argument("--keyword", action="append", default=None, help="覆盖 config.keywords")
     parser.add_argument(
         "--city", action="append", default=None,
-        help="城市码或中文名（080200/杭州、070200/南京、100200/海口），可重复",
+        help="城市码（可重复）；config.json → job51_cities 配了 {城市名: 城市码} 时也可传城市名",
     )
     parser.add_argument("--sort", type=int, default=1, help="排序：1=最新优先（默认），0=综合排序")
     args = parser.parse_args()
@@ -222,9 +227,13 @@ def main() -> int:
     cfg = load_config()
     keywords = args.keyword or cfg["keywords"]
     if args.city:
-        cities = [CITY_CODES.get(x, x) for x in args.city]
+        cmap = cfg.get("job51_cities") if isinstance(cfg.get("job51_cities"), dict) else {}
+        cities = [str(cmap.get(x, x)) for x in args.city]
     else:
-        cities = cfg.get("job51_cities") or DEFAULT_CITY_CODES
+        cities = resolve_cities(cfg)
+    if not cities:
+        print("[WARN] config.json 没有配置 job51_cities（51job 城市码列表），跳过 51job 搜索")
+        return 1
 
     cards: list[dict] = []
     for kw in keywords:
@@ -265,7 +274,7 @@ def main() -> int:
         job["salary_min_k"] = probe_job.get("salary_min_k")
         job["salary_max_k"] = probe_job.get("salary_max_k")
         job["salary_months"] = probe_job.get("salary_months")
-        job["score"] = rules.relevance_score(probe_job)
+        job["score"] = rules.relevance_score(probe_job, cfg.get("rules"))
         job["applied_before"] = jid in applied_ids or bool(job.get("card_applied"))
         jobs.append(job)
 

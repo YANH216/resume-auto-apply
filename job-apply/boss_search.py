@@ -127,7 +127,10 @@ def main() -> int:
 
     cfg = load_config()
     keywords = args.keyword or cfg["keywords"]
-    cities = cfg.get("boss_cities") or ["101210100", "101190100", "101310100"]
+    cities = cfg.get("boss_cities") or []  # 城市码列表在 config.json 里配置（不入库）
+    if not cities:
+        print("[WARN] config.json 没有配置 boss_cities（BOSS 城市码列表），跳过 BOSS 搜索")
+        return 1
 
     cards: list[dict] = []
     for kw in keywords:
@@ -162,7 +165,7 @@ def main() -> int:
     for jid, job in best.items():
         ev = rules.evaluate(job, cfg.get("rules"), card_level=True)
         job.update(ev)
-        job["score"] = rules.relevance_score(job)
+        job["score"] = rules.relevance_score(job, cfg.get("rules"))
         job["applied_before"] = jid in applied_ids
         jobs.append(job)
 

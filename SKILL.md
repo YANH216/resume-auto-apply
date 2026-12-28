@@ -177,8 +177,10 @@ $py = ".venv\Scripts\python.exe"
 
 ## 规则与配置速查
 
-- 城市：杭州 / 南京 / 海口；接受猎头岗；排除外包/驻场/OD/派遣/外包公司名单、招转培骗简历、僵尸岗、**工厂/工业管理系统类（WMS/WCS/MES/MOM/PLM/ERP/EMS/工控/工厂/车间/产线/仓储/设备管理等及工业行业）**。
-- 薪资：按 `profile.json → expectations` 的城市底线（杭州 13K、南京 12K、海口 12K）+ **必须标注 13 薪及以上**。
-- 简历匹配：JD 至少命中 2 个 `profile.json → resume_terms` 里的技能词；JD 额外要求 Python/Java/数据库/微服务**不影响**。
+- **个人偏好不入库、不写死在代码里**：城市（城市码）、期望薪资、岗位方向词、简历技能词等属于使用者的简历信息，都在 `config.json`（不入库）与运行时生成的 `data/profile.json`（`profile.py --refresh`：从在线简历 + 期望职位读取）里。
+- 城市码：猎聘 `cities`、BOSS `boss_cities`、智联 `zhaopin_cities`、51job `job51_cities`（在对应平台搜索页 URL 里查）。
+- 薪资：按 `profile.json → expectations` 的城市底线（读不到用 `config.json → rules.expectations`，再不行 `rules.salary_min_k` 兜底）+ **必须标注 `rules.require_months`（默认 13）薪及以上**。
+- 简历匹配：JD 至少命中 `min_positive`（默认 2）个 `profile.json → resume_terms` 里的技能词（运行时从在线简历提取；无画像时退回 `config.json → resume_fit.resume_positive`）；`resume_mismatch` 只记录不排除。
+- 方向词 / 打分词：`rules.title_include`、`title_exclude`、`ai_terms`、`fe_terms`（都在 config.json）；通用规则（外包/人力公司/招转培/僵尸岗/工厂类排除、活跃度）写在 `rules.py`；接受猎头岗。
 - 排序：候选按岗位新旧（新发布优先；智联/51job 用卡片发布时间）。
 - 关键词 / AI 说明文案 / 简历偏好：`config.json`；细化说明见 `references/rules.md`。

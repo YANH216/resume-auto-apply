@@ -8,27 +8,27 @@
 ### 猎聘（liepin）
 - 搜索：`https://www.liepin.com/zhaopin/?key=<kw>&city=<code>&dq=<code>&page=N`（page 从 1 起）
 - 卡片 `.job-card-pc-container`，jobId 在 `data-tlg-ext`；详情：猎头岗 `/a/<8位id>.shtml`，直招 `/job/<10位id>.shtml`
-- 城市码：杭州 070020、南京 060020、海南 130、全国 410
+- 城市码：填 `config.json → cities`（搜索页 URL 的 `city` / `dq` 参数；全国 410）
 - 投递：`.btn-main`（聊一聊）→ 对话窗 `textarea.im-ui-textarea` 发 AI 说明（`Input.insertText`+发送）→ `.chatwin-action .action-resume`（发简历）→ 弹窗「立即投递」→ 核对 `https://c.liepin.com/job/record/apply`
 - 细节：「聊一聊」会自动发默认打招呼语；`btn-main` 文字变「继续聊」= 已沟通过（跳过）；「发简历」后点「立即投递」才真正投递
 
 ### BOSS直聘（boss）
 - 搜索：`https://www.zhipin.com/web/geek/jobs?query=<kw>&city=<code>`，卡片 `li.job-card-box`（`a.job-name`、`.boss-name`、`.company-location`、`.tag-list li`）
-- 城市码：杭州 101210100、南京 101190100、海口 101310100（三亚 101310200）
+- 城市码：填 `config.json → boss_cities`（搜索页 URL 的 `city` 参数）
 - 详情：`https://www.zhipin.com/job_detail/<id>.html`；详情页薪资可读（如 `15-30K·14薪`），列表页薪资是加密字体读不出
 - 投递：详情页 `a.btn-startchat`（立即沟通）→ 弹出对话窗（自动发默认问候），`textarea.input-area` 输入 AI 说明后 **Enter 发送**（.chat-page 里输入框是 `.chat-input` contenteditable）；投完按钮变「继续沟通」；「发简历」按钮 **aria-label: 双方回复后可用**（平台限制，所以 BOSS 投递 = 立即沟通 + AI 说明）
 - 活跃度文案：「刚刚活跃 / 今日活跃 / 3日内活跃 / 2周内活跃 / 2月内活跃」；详情页底部「页面更新时间：YYYY-MM-DD」
 
 ### 智联招聘（zhaopin）
 - 搜索：`https://www.zhaopin.com/jobs/?jl=<code>&kw=<kw>`（`jl` 城市码），SPA 滚动加载（每页 20，`&p=` 无效）；数据在 `window.__INITIAL_STATE__` 与卡片 Vue 实例（`card.__vue__.$props.job`）
-- 城市码：杭州 653、南京 635、海口 799（省级 550）；详情：`https://www.zhaopin.com/jobdetail/<positionNumber>.htm`
+- 城市码（jl）：填 `config.json → zhaopin_cities`（搜索页 URL 的 `jl` 参数）；详情：`https://www.zhaopin.com/jobdetail/<positionNumber>.htm`
 - 详情数据：`__INITIAL_STATE__.jobDetail.detailedPosition`（salary/city/exp/edu/description/updateText/staff.hrOnlineState/hasAppliedPosition/positionBehaviorState.deliveryState）
 - 投递：`button.a-button`「立即投递」→ job-apply 弹窗（`.a-job-apply-workflow`：`a-job-apply-resume-selection-panel__deliver`「立即申请」/ 推荐码跳过 / 确定投递）→ 成功提示「已向对方发送简历和打招呼语」→ IM 会话页 `i.zhaopin.com/im?sessionId=…`（`textarea.im-sender__input` + `button.im-sender__send-btn`）发 AI 说明 → 核对按钮变「已投递」
 - 两个坑（已修）：① 新手引导遮罩 `im-message-entry-guide__mask` 会盖住「立即投递」→ 点击前 `el.remove()`；② 窗口窄时按钮可能出视口 → 点击前 `scrollIntoView({block:'center', inline:'center'})`
 
 ### 前程无忧（job51）
 - 搜索：`https://we.51job.com/pc/search?keyword=<kw>&jobArea=<code>&sortType=1`（最新优先）；卡片 `.joblist-item`
-- 城市码：杭州 080200、南京 070200、海口 100200；详情：`https://jobs.51job.com/all/<jobId>.html`
+- 城市码（jobArea）：填 `config.json → job51_cities`（搜索页 URL 的 `jobArea` 参数）；详情：`https://jobs.51job.com/all/<jobId>.html`
 - 详情字段：薪资 `.jTitle strong`（如 `1.5-2.5万·13薪`）、JD `.bmsg.job_msg`、`.apply-btn-new`（立即投递/已投递 disabled）、`.hr-card`（招聘官/活跃；页脚“猎头招聘”勿误判）、issueDate
 - 投递：`.apply-btn-new` → `.apply-component-resume-dialog`「请选择需要投递的简历」→「立即申请」→ 核对；「我的申请」页 `i.51job.com/userset/my_apply.php` 去重
 - 无文字聊天（只有微信扫码沟通）→ AI 说明发不了
@@ -64,7 +64,7 @@
 - 同一轮二选一（索要简历优先）；但**简历已处理过**（已发 / `skipped_job_closed`）而对方还发过聊天消息 → 仍会按「单纯聊天」补回一次自动回复（`decide_actions(..., has_chat)`）
 去重：`data/resume_requests.json`（`handled`=简历已发或 `skipped_job_closed`、`replied`=自动回复已发，键=`<平台>:conv:<会话标识>`（BOSS 公司|HR名、猎聘 toImid、智联 sessionId），每个只做一次；`log`）。默认演练，`--submit` 才发送。
 - 列表时间解析（`parse_list_time`）：`HH:MM`（今天）/`昨天`/`昨天 HH:MM`/`星期X`/`M月D日`/`YYYY-MM-DD`/`N天前`/`刚刚`；解析不了 → 跳过（宁可不看）。例：今天 12-28 周一，`星期六`→12-26，`12月17日`→12-17（11 天，算 14 天内），`12月9日`→超 14 天跳过。
-- 旧的 `平台:job_id` 键已迁移：2026-12-27 给谷女士（BOSS）发过简历 → `handled["boss:conv:杭州本曜科技有限公司|谷女士"]`。
+- 去重键示例：`boss:conv:<公司>|<HR名>`、`liepin:conv:<toImid>`、`zhaopin:conv:<sessionId>`；旧版 `平台:job_id` 键已废弃。
 
 ### BOSS直聘
 - 聊天页 `https://www.zhipin.com/web/geek/chat`；左侧会话列表 `.user-list li`（`.name-box > span` = 姓名/公司/角色，`.last-msg-text`，`.message-status` 有值 = 最后一条是我方发的 [送达]/[已读]，`.notice-badge` = 对方未读数）

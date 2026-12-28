@@ -93,23 +93,25 @@ $py = ".venv\Scripts\python.exe"
 - **去重**：`data/resume_requests.json`（`handled`=简历已发或 `skipped_job_closed`、`replied`=自动回复已发，键=`<平台>:conv:<会话标识>`（BOSS `公司|HR名`、猎聘 toImid、智联 sessionId），每个会话各只做一次；`log` 记录每次检测/发送）。
 - 默认演练（只检测），`--submit` 才真正发送；`--platform` / `--job`（key/岗位包含该字符串）/ `--days` 过滤。
 
-## 城市码
+## 城市码 / 筛选偏好（代码不内置任何个人偏好，全部来自 config.json 与运行时画像）
 
-| 平台 | 杭州 | 南京 | 海口 | 备注 |
-|---|---|---|---|---|
-| 猎聘 | 070020 | 060020 | 130（海南全省） | 翻页 `&page=N` |
-| BOSS直聘 | 101210100 | 101190100 | 101310100 | 三亚 101310200 |
-| 智联招聘 | 653 | 635 | 799 | 滚动加载；海南省级 550 |
-| 前程无忧 | 080200 | 070200 | 100200 | `we.51job.com/pc/search?...&sortType=1`（最新优先） |
-
-## 筛选偏好（已固化在 config.json / rules.py）
-
-- 城市：杭州、南京、海口；接受猎头岗；严格排除外包/驻场/OD/派遣/外包公司名单、**人力资源/劳务公司**（公司名或招聘方/顾问公司名含「人力资源/劳务派遣/劳务服务/人才服务/人力资本」，如外企德科、北京科锐国际、XX人力资源服务公司；招聘方公司名取自猎聘详情页「猎头顾问 · XX公司」、BOSS `.job-boss-info`（如「张女士｜科锐国际｜猎头顾问」）、智联 proxyName — 匿名化成「某深圳大型通信设备公司」的外包岗靠它识别）。
-- **薪资**：按期望职位——杭州 ≥13K、南京 ≥12K、海口/海南 ≥12K；**必须标注 13 薪及以上**（14/15/16 薪也算）。
-- **工厂/工业管理系统类直接排除**：WMS/WCS/MES/MOM/PLM/ERP/SRM/SCADA/PLC/EMS、工控、工业自动化、工厂、车间、产线、仓储、制造执行、生产管理、设备管理、工业互联网，及工业自动化/电气机械/仪器仪表/整车制造/汽车制造/原材料/化工/冶金等行业。
-- **简历匹配**：JD 至少命中 2 个简历技能词（React/Vue/TS/Taro 小程序/React Native/鸿蒙 ArkTS/ECharts/Prompt/大模型等）；JD 额外要求 Python/Java/数据库/微服务**不影响**。
-- **排序**：候选按岗位新旧排序（新发布优先；智联/前程无忧用卡片发布时间，BOSS 列表无时间暂按相关度）。
-- 投递前需过详情页复核（薪资/13薪/时间/活跃度/JD/简历匹配）；已投递自动去重。
+- 城市码（各平台搜索的城市参数名不同，填到 `config.json`；在对应平台搜索页选好城市后，地址栏 URL 里带的就是城市码）：
+  - 猎聘：`cities`（`["<城市码>", ...]`；搜索页 URL 的 `city` / `dq` 参数；全国用 `410`）
+  - BOSS直聘：`boss_cities`（`zhipin.com/web/geek/jobs?...&city=<城市码>`）
+  - 智联招聘：`zhaopin_cities`（`{"城市名": "城市码"}`；`zhaopin.com/jobs/?jl=<城市码>&kw=...` 的 `jl` 参数）
+  - 前程无忧：`job51_cities`（`["<城市码>", ...]`；`we.51job.com/pc/search?...&jobArea=<城市码>`）
+- **筛选偏好不入库、不在代码里**：城市、期望薪资、简历技能词等属于使用者的简历信息，实际运行时由 `profile.py --refresh` 从四个平台的**在线简历 + 期望职位**读取，写入 `data/profile.json`（不入库）：
+  - `expectations`：各城市期望薪资 → 薪资底线按它判定（薪资下限 ≥ 该城市期望下限）；读不到时兜底用 `config.json → rules.expectations`；
+  - `resume_terms`：在线简历里识别出的技能词 → `resume_fit` 用（JD 至少命中 `min_positive` 个）；
+  - 提取技能词用的词典：`config.json → profile.term_dict`（不配则用 `profile.py` 里的通用技术词表兜底）。
+- `config.json` 里由使用者自己填的偏好项（`config.example.json` 里都是占位符/空值）：`keywords`、`cities`、`boss_cities`、`zhaopin_cities`、`job51_cities`、`rules.title_include` / `rules.title_exclude`（岗位名方向词）、`rules.ai_terms` / `rules.fe_terms`（相关度加分词）、`rules.salary_min_k`、`rules.expectations`、`resume_fit.resume_positive` / `resume_fit.resume_mismatch`、`profile.term_dict`。
+- **通用规则（不涉及个人信息，写在 rules.py）**：
+  - 接受猎头岗（`exclude_headhunter` 可关）；严格排除外包/驻场/OD/派遣/外包公司名单、**人力资源/劳务公司**（公司名或招聘方/顾问公司名含「人力资源/劳务派遣/劳务服务/人才服务/人力资本」；招聘方公司名取自猎聘详情页「猎头顾问 · XX公司」、BOSS `.job-boss-info`、智联 proxyName — 匿名化成「某XX公司」的外包岗靠它识别）。
+  - **薪资**：必须标注 `require_months`（默认 13）薪及以上（14/15/16 薪也算）；薪资下限低于该城市期望底线 → 排除。
+  - **工厂/工业管理系统类直接排除**：WMS/WCS/MES/MOM/PLM/ERP/SRM/SCADA/PLC/EMS、工控、工业自动化、工厂、车间、产线、仓储、制造执行、生产管理、设备管理、工业互联网，及工业自动化/电气机械/仪器仪表/整车制造/汽车制造/原材料/化工/冶金等行业。
+  - **简历匹配（resume_fit）**：JD 至少命中 `min_positive`（默认 2）个**简历里有的技能词**（`data/profile.json → resume_terms`）；`resume_mismatch`（可选，config）只做记录、不排除。
+  - **排序**：候选按岗位新旧排序（新发布优先；智联/前程无忧用卡片发布时间，BOSS 列表无时间暂按相关度）。
+  - 投递前需过详情页复核（薪资/13薪/时间/活跃度/JD/简历匹配）；已投递自动去重。
 - `AI 说明`：猎聘/智联/BOSS 会发 `config.json → apply.ai_note` 文案；前程无忧发不了。猎聘的说明发送**校验看消息列表**（`.im-ui-message-item`）而不是整页 innerText；2×2 平铺小窗口下「发送」按钮在视口外时用 JS click（2026-12-28 修复：之前 AI 说明没发出去却记成 note_sent=True）。
 - **QQ 执行总结**：`auto_run.py → _finish_notify → send_qq_summary` 调 `E:\workspace\qq-notify\notify.py`；失败自动重试 3 次（间隔 5s/10s）；qq-notify 取 token 时主地址失败会重试并走备用地址。
 

@@ -195,7 +195,7 @@ def main() -> int:
     for jid, job in best.items():
         ev = rules.evaluate(job, cfg.get("rules"))
         job.update(ev)
-        job["score"] = rules.relevance_score(job)
+        job["score"] = rules.relevance_score(job, cfg.get("rules"))
         job["url"] = detail_url(jid)
         job["applied_before"] = jid in applied_ids
         jobs.append(job)

@@ -229,7 +229,7 @@ def company_match(a: str, b: str) -> bool:
         return False
     if na in nb or nb in na:
         return True
-    # 列表页公司名常被截断（如「杭州金智云联网络科技」vs「...有限公司」）
+    # 列表页公司名常被截断（如「某某网络科技」vs「...有限公司」）
     k = 0
     while k < min(len(na), len(nb)) and na[k] == nb[k]:
         k += 1
@@ -254,7 +254,7 @@ def match_applied(recs: list[dict], text: str) -> dict | None:
         comp_hit = len(comp) >= 4 and (comp in nt or (len(nt) >= 6 and nt in comp))
         sal_hit = len(sal) >= 4 and sal in nt
         if not (comp_hit or (title_hit and sal_hit)):
-            # 公司名被截断（如列表页「杭州金智云联网络科技」）也认
+            # 公司名被截断（如列表页「某某网络科技」）也认
             comp_hit = any(company_match(r.get("company"), seg) for seg in [text] if seg)
             if not (comp_hit or (title_hit and sal_hit)):
                 continue

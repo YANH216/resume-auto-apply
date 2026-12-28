@@ -369,7 +369,7 @@ def salary_prerank(job: dict, rules_cfg: dict) -> int:
     smin, _smax = rules.parse_salary(text)
     months = rules.parse_months(text)
     need_m = rules_cfg.get("require_months") or 0
-    exp_min = rules_cfg.get("salary_min_k", 12)
+    exp_min = rules_cfg.get("salary_min_k", 0)
     loc = job.get("location") or ""
     for e in rules_cfg.get("expectations", []):
         names = [e.get("city", "")] + list(e.get("aliases", []))

@@ -1,25 +1,63 @@
 {
+  "_说明": "复制为 config.json 后填写你自己的偏好。城市码/期望薪资/简历技能词等属于个人简历信息，config.json 与 data/ 不入库；期望薪资与简历技能词在运行时由 profile.py --refresh 从在线简历/期望职位读取到 data/profile.json（这里的 expectations 只是读不到时的兜底，可留空）。",
   "platform": "liepin",
   "resume_path": "path/to/your/resume.docx",
-  "keywords": ["前端开发", "前端工程师", "Web前端", "React", "Vue"],
-  "cities": ["060020", "070020", "130"],
-  "boss_cities": ["101210100", "101190100", "101310100"],
+  "keywords": [
+    "<关键词1>",
+    "<关键词2>"
+  ],
+  "cities": [
+    "<猎聘城市码>"
+  ],
+  "boss_cities": [
+    "<BOSS城市码>"
+  ],
+  "zhaopin_cities": {
+    "<城市名>": "<智联城市码>"
+  },
+  "job51_cities": [
+    "<51job城市码>"
+  ],
   "pages_per_keyword": 1,
+  "profile": {
+    "term_dict": [
+      "<从在线简历里识别技能词用的词典：技能词1>",
+      "<技能词2>"
+    ]
+  },
   "rules": {
     "exclude_outsourcing": true,
     "exclude_headhunter": false,
-    "salary_min_k": 12,
-    "require_months": 13,
-    "expectations": [
-      {"city": "杭州", "salary_min_k": 13, "salary_max_k": 16},
-      {"city": "南京", "salary_min_k": 12, "salary_max_k": 15},
-      {"city": "海口", "salary_min_k": 12, "salary_max_k": 14, "aliases": ["海南", "三亚"]}
+    "title_include": [
+      "<岗位名方向词1>",
+      "<方向词2>"
     ],
+    "title_exclude": [
+      "<岗位名要排除的词1>"
+    ],
+    "ai_terms": [
+      "<相关度加分词1>"
+    ],
+    "fe_terms": [
+      "<技能栈加分词1>"
+    ],
+    "salary_min_k": 0,
+    "require_months": 13,
+    "expectations": [],
     "max_age_days": 60,
     "warn_age_days": 30,
     "inactive_warn_days": 14,
     "high_salary_low_bar_k": 20,
     "min_jd_chars": 60
+  },
+  "resume_fit": {
+    "min_positive": 2,
+    "resume_positive": [
+      "<简历里有的技能词（无画像时的兜底）>"
+    ],
+    "resume_mismatch": [
+      "<简历里没有的技能词（只记录不排除）>"
+    ]
   },
   "apply": {
     "daily_limit": 15,

@@ -79,36 +79,16 @@ SUSPICIOUS_TERMS = [
     "加微信", "加QQ", "试岗", "无经验可做", "高额回报", "月入过万",
 ]
 
-# 岗位名要包含其一，才认为是前端方向
-TITLE_INCLUDE = [
-    "前端", "web", "frontend", "h5", "全栈", "小程序", "react", "vue",
-    "node", "大前端", "javascript", "js", "跨端", "electron", "taro",
-]
-
-# 岗位名包含即排除
-TITLE_EXCLUDE = [
-    "实习", "兼职", "校招", "应届", "销售", "客服", "运营", "主播", "文员",
-    "助理", "测试", "算法", "运维", "实施", "项目经理", "产品经理", "安卓",
-    "android", "ios", "嵌入式", "硬件", "java", "python", "后端", "大数据",
-    "数据开发", "管培生", "招聘专员", "行政", "人事", "财务", "讲师", "教师",
-]
-
-AI_TERMS = [
-    "AI", "大模型", "LLM", "Agent", "智能体", "RAG", "MCP", "Prompt", "提示词",
-    "Cursor", "Copilot", "Claude", "ChatGPT", "OpenAI", "DeepSeek", "知识库",
-    "流式", "SSE", "Function Calling", "LangChain", "LangGraph", "向量",
-]
-FE_TERMS = [
-    "React", "Vue", "Vue3", "Angular", "Svelte", "TypeScript", "JavaScript",
-    "ES6", "HTML5", "CSS3", "Webpack", "Vite", "组件库", "工程化", "性能优化",
-    "单元测试", "CI/CD", "Monorepo", "小程序", "React Native", "Taro",
-    "Flutter", "Electron", "鸿蒙", "ArkTS", "uni-app", "Node.js", "WebSocket",
-]
+# ---- 方向 / 打分词表：来自使用者的 config.json（不入库；每个人的求职方向和技能各不相同）----
+#   rules.title_include  岗位名必须包含其一（为空则不按方向筛）
+#   rules.title_exclude  岗位名包含即排除
+#   rules.ai_terms       加分词（标题含 → +4；正文命中 → 每个 +2，最多 4 个）
+#   rules.fe_terms       技能栈加分词（正文命中 → 每个 +1，最多 6 个）
 
 DEFAULT_RULES = {
     "exclude_outsourcing": True,     # 强外包词/外包名单 直接排除
     "exclude_headhunter": False,     # 是否排除猎头岗（匿名“某…”公司）
-    "salary_min_k": 12,              # 硬性要求：薪资下限 >= 12K
+    "salary_min_k": 0,               # 无匹配城市期望时的兜底薪资下限（K）；0=不设底线（期望底线来自 profile.json → expectations）
     "require_months": 13,            # 硬性要求：必须标注 13 薪及以上（14/15/16 薪也算）
     "max_age_days": 60,              # 超过此天数未更新 → 排除（疑似僵尸岗）
     "warn_age_days": 30,             # 超过此天数未更新 → 警告
@@ -117,32 +97,11 @@ DEFAULT_RULES = {
     "min_jd_chars": 60,              # JD 少于这么多字 → 警告
 }
 
-# ---------------- 简历匹配（基于 简历内容） ----------------
-# 简历里有的：React / Vue / TS / Taro 小程序 / React Native / 鸿蒙 ArkTS·ArkUI /
-# Vite·Webpack / Redux·Vuex·Pinia / ElementUI·AntDesign·ECharts / 性能优化·组件化 /
-# AI 工具(Claude Code·Cursor·Copilot)·Prompt·大模型 API·SSE·WebSocket / 飞书 / 项目管理
-RESUME_POSITIVE = [
-    "react", "vue", "typescript", "javascript", "html5", "css3", "taro", "小程序",
-    "react native", "arkts", "arkui", "鸿蒙", "harmony", "vite", "webpack", "redux",
-    "vuex", "pinia", "elementui", "element ui", "ant design", "antd", "echarts",
-    "websocket", "sse", "prompt", "claude", "cursor", "copilot", "大模型", "飞书",
-    "数据可视化", "后台管理", "中后台", "多端", "性能优化", "组件化", "组件库", "工程化",
-]
-
-# 简历里没有的（JD 里要求这些越多，越不搭）
-RESUME_MISMATCH = [
-    "java", "python", "golang", "go语言", "c++", "c#", "php", "rust", "spring",
-    "springboot", "django", "flask", "fastapi", ".net", "mysql", "redis", "mongodb",
-    "postgres", "数据库", "微服务", "分布式", "高并发", "kafka", "docker", "kubernetes",
-    "k8s", "hadoop", "spark", "flink", "大数据", "机器学习", "深度学习", "算法工程",
-    "嵌入式", "驱动开发", "flutter", "electron", "webgl", "three.js", "threejs",
-    "cocos", "unity", "音视频", "webrtc", "直播", "低代码", "运维", "测试开发",
-    "自动化测试", "android原生", "ios原生", "objective-c", "swift", "kotlin", "dart",
-]
-
+# ---------------- 简历匹配（resume_fit） ----------------
+# 「简历里会什么」的技能词在运行时由 profile.py 从在线简历提取（data/profile.json → resume_terms）；
+# 兜底正向词表 resume_positive 与「简历里没有的词表」resume_mismatch 都在 config.json → resume_fit（不入库）。
 DEFAULT_FIT = {
-    "min_positive": 2,       # JD 至少命中 2 个简历里的技能词（React/Vue/TS/小程序/鸿蒙/AI 等）
-    # 注：JD 里顺带要求 Python/Java/数据库/微服务等后端技术不影响投递（用户确认：无所谓）
+    "min_positive": 2,       # JD 至少命中 2 个简历里的技能词
 }
 
 
@@ -164,9 +123,15 @@ def resume_fit(job: dict, cfg: dict | None = None) -> dict:
         job.get("jd_text") or "",
         job.get("card_text") or "",
     ])
-    pos_terms = load_profile().get("resume_terms") or RESUME_POSITIVE
+    # 简历技能词：优先 profile.json → resume_terms（profile.py 运行时从在线简历提取）；
+    # 没有画像时退回 config.json → resume_fit.resume_positive；都没有就跳过这项检查。
+    pos_terms = load_profile().get("resume_terms") or c.get("resume_positive") or []
+    mis_terms = c.get("resume_mismatch") or []
+    if not pos_terms:
+        return {"fit": "ok", "positive": [], "mismatch": [],
+                "reasons": ["尚无简历画像（resume_terms 为空，先跑 profile.py --refresh）"]}
     pos = [t for t in pos_terms if _hit(text, t)]
-    mis = [t for t in RESUME_MISMATCH if _hit(text, t)]
+    mis = [t for t in mis_terms if _hit(text, t)]
     reasons: list[str] = []
     fit = "ok"
     if len(pos) < c["min_positive"]:
@@ -313,11 +278,13 @@ def evaluate(job: dict, rules: dict | None = None, card_level: bool = False) -> 
     if job.get("is_ad"):
         exclude("平台广告位岗位")
 
-    # 2) 标题方向
+    # 2) 标题方向（词表来自 config.json → rules.title_include / title_exclude）
     tl = title.lower()
-    if not any(t.lower() in tl for t in TITLE_INCLUDE):
-        exclude("岗位名不是前端方向")
-    for w in TITLE_EXCLUDE:
+    title_include = cfg.get("title_include") or []
+    title_exclude = cfg.get("title_exclude") or []
+    if title_include and not any(t.lower() in tl for t in title_include):
+        exclude("岗位名不含方向词（config rules.title_include）")
+    for w in title_exclude:
         if re.fullmatch(r"[A-Za-z0-9 +#./-]+", w):
             hit = re.search(r"(?<![A-Za-z0-9])" + re.escape(w) + r"(?![A-Za-z0-9])", title, re.I) is not None
         else:
@@ -412,7 +379,9 @@ def evaluate(job: dict, rules: dict | None = None, card_level: bool = False) -> 
     job["salary_expected_min_k"] = exp_min_k
     if not card_level:
         if smin is None:
-            exclude("未标注薪资/薪数，无法确认是否满足期望（12K+ 且 13 薪）")
+            need_m = cfg.get("require_months") or 0
+            tip = f"{exp_min_k:g}K+" if exp_min_k else "期望"
+            exclude(f"未标注薪资/薪数，无法确认是否满足期望（{tip} 且 {need_m} 薪）" if need_m else f"未标注薪资/薪数，无法确认是否满足期望（{tip}）")
         else:
             if smin < exp_min_k:
                 where = f"（{exp_city}期望）" if exp_city else ""
@@ -458,17 +427,21 @@ def evaluate(job: dict, rules: dict | None = None, card_level: bool = False) -> 
     }
 
 
-def relevance_score(job: dict) -> int:
-    """和求职者背景（7 年前端、偏 AI 应用）的相关性打分。"""
+def relevance_score(job: dict, rules: dict | None = None) -> int:
+    """相关性打分（词表来自 config.json → rules.title_include / ai_terms / fe_terms）。"""
+    r = rules or {}
+    ti = r.get("title_include") or []
+    ai = r.get("ai_terms") or []
+    fe = r.get("fe_terms") or []
     text = (job.get("title") or "") + "\n" + (job.get("jd_text") or "") + "\n" + (job.get("card_text") or "")
     score = 0
-    title = job.get("title") or ""
-    if re.search(r"前端|web|frontend|全栈", title, re.I):
+    title = (job.get("title") or "").lower()
+    if any(t.lower() in title for t in ti):
         score += 5
-    if re.search(r"AI|大模型|智能体|Agent", title, re.I):
+    if any(t.lower() in title for t in ai):
         score += 4
-    ai_hits = sum(1 for t in AI_TERMS if re.search(re.escape(t), text, re.I))
-    fe_hits = sum(1 for t in FE_TERMS if re.search(re.escape(t), text, re.I))
+    ai_hits = sum(1 for t in ai if re.search(re.escape(t), text, re.I))
+    fe_hits = sum(1 for t in fe if re.search(re.escape(t), text, re.I))
     score += min(ai_hits, 4) * 2 + min(fe_hits, 6)
 
     exp = job.get("exp") or ""

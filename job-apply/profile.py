@@ -30,16 +30,27 @@ RESUME_PAGES = [
     ("liepin", "猎聘", "https://c.liepin.com/resume/edit"),
 ]
 
-# 用于从在线简历里自动识别“这个人会什么”的技能词典（命中即加入 resume_terms）
-TERM_DICT = [
-    "react", "vue", "vue3", "angular", "svelte", "typescript", "javascript", "es6",
-    "html5", "css3", "taro", "小程序", "react native", "arkts", "arkui", "鸿蒙",
-    "harmony", "vite", "webpack", "redux", "vuex", "pinia", "elementui", "element ui",
-    "ant design", "antd", "echarts", "websocket", "sse", "prompt", "claude", "cursor",
-    "copilot", "大模型", "飞书", "数据可视化", "后台管理", "中后台", "多端",
-    "性能优化", "组件化", "组件库", "工程化", "next.js", "uni-app", "node.js",
-    "node", "小程序云开发", "微前端", "electron", "flutter", "canvas", "svg", "d3",
+# 从在线简历里提取「这个人会什么」的技能词时用的词典（命中即加入 resume_terms）。
+# 每个人/方向的词表不同：优先用 config.json → profile.term_dict（不入库）；
+# 没配时用下面这份通用技术词表兜底。
+DEFAULT_TERM_DICT = [
+    # 通用编程语言 / 前端 / 后端 / 数据 / 运维 / 测试 / AI 等常见词（彼此独立，与具体简历无关）
+    "python", "java", "javascript", "typescript", "go", "c++", "c#", "php", "rust", "ruby", "swift", "kotlin",
+    "react", "vue", "angular", "svelte", "node.js", "next.js", "nuxt", "jquery", "html", "html5", "css", "css3", "sass", "less",
+    "webpack", "vite", "redux", "vuex", "pinia", "react native", "flutter", "uni-app", "taro", "小程序", "electron",
+    "spring", "spring boot", "django", "flask", "fastapi", "express", "nestjs",
+    "mysql", "postgresql", "oracle", "sqlite", "redis", "mongodb", "elasticsearch", "kafka", "rabbitmq",
+    "docker", "kubernetes", "k8s", "linux", "git", "nginx", "微服务", "分布式", "高并发",
+    "hadoop", "spark", "flink", "hive", "机器学习", "深度学习", "pytorch", "tensorflow", "大模型", "llm", "prompt", "rag",
+    "android", "ios", "echarts", "d3", "three.js", "webgl", "canvas", "svg", "websocket", "sse",
+    "自动化测试", "测试开发", "运维", "数据分析", "数据可视化", "项目管理", "excel", "sql", "英语",
 ]
+
+
+def get_term_dict(cfg: dict) -> list[str]:
+    """在线简历技能词词典：config.json → profile.term_dict 优先，否则用通用词表。"""
+    td = ((cfg or {}).get("profile") or {}).get("term_dict")
+    return list(td) if isinstance(td, list) and td else list(DEFAULT_TERM_DICT)
 
 
 def read_config() -> dict:
@@ -132,14 +143,14 @@ def read_zhaopin_expectations() -> list[dict]:
 
 
 def merge_expectations(items: list[dict], old: list[dict]) -> list[dict]:
-    """同城市取：最低下限、最高上限；沿用旧配置里的 aliases（如 海口→海南/三亚）。"""
+    """同城市取：最低下限、最高上限；沿用旧配置/profile 里该城市的 aliases（省/别名，可选）。"""
     alias_map = {e.get("city"): e.get("aliases", []) for e in old if isinstance(e, dict)}
     by_city: dict[str, dict] = {}
     for x in items:
         city = x["city"]
         cur = by_city.setdefault(city, {
             "city": city, "salary_min_k": x["salary_min_k"], "salary_max_k": x["salary_max_k"],
-            "aliases": alias_map.get(city, ["海南", "三亚"] if city == "海口" else []),
+            "aliases": alias_map.get(city, []),
         })
         cur["salary_min_k"] = min(cur["salary_min_k"], x["salary_min_k"])
         cur["salary_max_k"] = max(cur["salary_max_k"], x["salary_max_k"])
@@ -184,7 +195,7 @@ def main() -> int:
 
     if texts:
         combined = "\n".join(texts)
-        terms = [t for t in TERM_DICT if rules._hit(combined, t)]
+        terms = [t for t in get_term_dict(cfg) if rules._hit(combined, t)]
         print(f"[INFO] 在线简历合并 {len(combined)} 字 → 识别出 {len(terms)} 个技能词")
     else:
         terms = []
