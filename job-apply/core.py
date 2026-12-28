@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import random
 import socket
 import subprocess
 import time
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -25,6 +27,7 @@ PROFILE_DIR = ROOT / "profiles"
 DATA_DIR = ROOT / "data"
 RECON_DIR = DATA_DIR / "recon"
 SCREEN_DIR = DATA_DIR / "screenshots"
+LOCK_DIR = DATA_DIR / ".locks"
 APPLICATIONS_FILE = DATA_DIR / "applications.json"
 CHROME_EXE = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
 
@@ -38,8 +41,59 @@ PLATFORM_DOMAINS = {
     "job51": "51job.com",
 }
 
-for _d in (PROFILE_DIR, DATA_DIR, RECON_DIR, SCREEN_DIR):
+for _d in (PROFILE_DIR, DATA_DIR, RECON_DIR, SCREEN_DIR, LOCK_DIR):
     _d.mkdir(parents=True, exist_ok=True)
+
+
+@contextmanager
+def file_lock(name: str, timeout: float = 20.0):
+    """跨进程文件锁（Windows 用 msvcrt.locking，其他系统用 fcntl.flock）。
+
+    用于四个平台并行投递时保护共享文件（applications.json / skill_health.json 等）的读改写，
+    避免两个进程同时读旧内容再保存 → 丢掉对方的更新。
+    """
+    LOCK_DIR.mkdir(parents=True, exist_ok=True)
+    path = LOCK_DIR / (name if name.endswith(".lock") else name + ".lock")
+    f = open(path, "a+b")
+    locked = False
+    try:
+        f.seek(0, os.SEEK_END)
+        if f.tell() == 0:
+            f.write(b"0")
+            f.flush()
+        deadline = time.time() + timeout
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    raise TimeoutError(f"等待文件锁超时：{path.name}")
+                time.sleep(0.05)
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            f.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def free_port() -> int:
@@ -452,8 +506,58 @@ def load_applications() -> dict:
     return {"applied": {}, "log": []}
 
 
+def _rec_ts(rec) -> str:
+    """投递记录里用于比较新旧的时间戳（没有就返回空串）。"""
+    if not isinstance(rec, dict):
+        return ""
+    for k in ("submitted_at", "ts", "updated_at", "applied_at", "checked_at"):
+        if rec.get(k):
+            return str(rec[k])
+    return ""
+
+
 def save_applications(data: dict) -> None:
-    data["updated_at"] = datetime.now().isoformat(timespec="seconds")
-    APPLICATIONS_FILE.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    """保存投递记录（跨进程安全：加锁 + 与磁盘现有内容合并，再原子替换）。
+
+    四个平台现在并行投递，各自只往自己的 key 里写；如果直接整文件覆盖，后保存的会把
+    别的平台刚写入的记录冲掉。这里在锁内重新读盘 → applied 按 key 合并（时间戳较新的为准；
+    磁盘已有而内存没有的 key 保留）、log 按内容去重合并 → 写临时文件后 os.replace。
+    """
+    data.setdefault("applied", {})
+    data.setdefault("log", [])
+    with file_lock("applications"):
+        disk: dict = {"applied": {}, "log": []}
+        if APPLICATIONS_FILE.exists():
+            try:
+                disk = json.loads(APPLICATIONS_FILE.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                disk = {"applied": {}, "log": []}
+        disk.setdefault("applied", {})
+        disk.setdefault("log", [])
+        for k, v in data["applied"].items():
+            old = disk["applied"].get(k)
+            if old is None:
+                disk["applied"][k] = v
+                continue
+            tv, to = _rec_ts(v), _rec_ts(old)
+            # 时间戳较新的为准；都没时间戳时保留磁盘已有（可能是别的平台刚更新的）
+            if tv and (not to or tv >= to):
+                disk["applied"][k] = v
+        seen = {json.dumps(e, sort_keys=True, ensure_ascii=False) for e in disk["log"]}
+        for e in data["log"]:
+            s = json.dumps(e, sort_keys=True, ensure_ascii=False)
+            if s not in seen:
+                disk["log"].append(e)
+                seen.add(s)
+        out = {
+            "applied": disk["applied"],
+            "log": disk["log"],
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        tmp = APPLICATIONS_FILE.with_name(APPLICATIONS_FILE.name + f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, APPLICATIONS_FILE)
+        # 同步回内存，后续再 save 时不会把旧内容当新变化
+        data["applied"] = disk["applied"]
+        data["log"] = disk["log"]
+        data["updated_at"] = out["updated_at"]

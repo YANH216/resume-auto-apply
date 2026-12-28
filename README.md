@@ -19,7 +19,7 @@
 - **自我评价与概率校准**：`sync_outcomes.py` 同步四平台真实投递状态 → `self_eval.py` 计算简历匹配度、面试邀约概率估算并校准（`data/self_eval/`）。
 - **改版预警**：`skill_health.py` 的选择器/验证码/按钮缺失检测 → `[SKILL_UPDATE_NEEDED]`。
 - **平台子代理**：在 Claude Code 中执行时，主代理为 4 个平台各启动一个子代理并行执行对应平台的投递工作（见 `SKILL.md`「平台子代理」）。
-- **定时任务**：`auto_run.py` 可由 Windows 计划任务在工作日 10:00 / 15:00 运行（`register_task.py` 注册）。
+- **定时任务**：`auto_run.py` 可由 Windows 计划任务在工作日 10:00 / 15:00 运行（`register_task.py` 注册）；第 2 步四个平台**并行**跑「搜索 → 投递」（线程池，各平台仍使用自己的窗口与节奏；`applications.json` / `skill_health.json` 用跨进程文件锁 + 合并保存防并发丢数据），整轮约 10~12 分钟。
 - **QQ 执行总结通知（可选）**：`auto_run.py` 每次跑完（成功 / 有异常 / 异常中断）后，可通过外部工具 `qq-notify`（QQ 官方机器人）把本次执行总结私聊发给用户；在 `config.json → notify.qq` 里配置 `{"enabled": true, "script": "<qq-notify/notify.py 路径>"}` 开启，`--no-notify` 可单次关闭。总结只含统计与岗位信息，不含简历原文等个人信息。
 - **异常判定 & 自动介入（定时任务）**：`auto_run.py` 每轮结束先判定本次运行有没有问题（子进程非零退出/超时/异常、`skill_health` 改版预警如 `blocked_by_captcha` / `error_*` / 搜索页解析不到卡片 / 会话列表打不开、未捕获异常；登录失效只报告不介入）；有问题就无头启动一次 Claude Code（`claude -p`，工作目录=项目，`--permission-mode acceptEdits`，`--allowedTools Read,Edit,Write,Glob,Grep,Bash`，限时 900s + 预算上限 $0.5（美元）），让它读日志与 SKILL、判断根因、最小改动修复并复跑失败步骤，最终给 `结论/根因/处理/验证`。**每次介入都写日志**：当天 `data/auto_runs/YYYY-MM-DD.log` 的 `[JUDGE]` 行、`data/auto_runs/interventions.jsonl`、`data/auto_runs/interventions/<时间>_<status>.md`；QQ 总结多一行「🤖 自动介入」。`--no-intervention` 可单次关闭，`config.json → intervention` 可调开关/超时/预算（会消耗 Claude Code 的 token/额度，只在异常时触发）。
 

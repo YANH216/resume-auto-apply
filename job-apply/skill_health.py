@@ -20,17 +20,19 @@ HEALTH_FILE = DATA_DIR / "skill_health.json"
 
 def note(platform: str, reason: str, detail: str = "") -> None:
     try:
+        import core  # 同目录的 core（提供跨进程文件锁，防止并行投递时丢事件）
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        data = json.loads(HEALTH_FILE.read_text(encoding="utf-8")) if HEALTH_FILE.exists() else {"events": []}
-        events = data.setdefault("events", [])
-        events.append({
-            "ts": datetime.now().isoformat(timespec="seconds"),
-            "platform": platform,
-            "reason": reason,
-            "detail": str(detail)[:300],
-        })
-        data["events"] = events[-200:]
-        HEALTH_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        with core.file_lock("skill_health"):
+            data = json.loads(HEALTH_FILE.read_text(encoding="utf-8")) if HEALTH_FILE.exists() else {"events": []}
+            events = data.setdefault("events", [])
+            events.append({
+                "ts": datetime.now().isoformat(timespec="seconds"),
+                "platform": platform,
+                "reason": reason,
+                "detail": str(detail)[:300],
+            })
+            data["events"] = events[-200:]
+            HEALTH_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:  # noqa: BLE001
         pass
     print(f"[SKILL_UPDATE_NEEDED] 平台={platform}｜原因={reason}" + (f"｜详情={str(detail)[:120]}" if detail else ""))

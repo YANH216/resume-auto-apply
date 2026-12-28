@@ -3,8 +3,11 @@
 
 流程：工作日判断 → start.py 打开四平台并检查登录（未登录的平台本次跳过并记日志）
 → 【第 0.5 步】send_resumes.py：处理「上一轮投递之后」对方索要简历的会话（每平台一个独立子任务）
-→ profile.py 刷新画像（在线简历 + 期望职位）→ 四平台各自「搜索 → 投递 --limit 5 --submit」
-→ 同步投递状态 → 自我评价 → 【异常判定 & 自动介入】→ 通过 QQ 官方机器人（qq-notify）把本次执行总结发给用户。
+→ profile.py 刷新画像（在线简历 + 期望职位）
+→ 【第 2 步】四平台**并行**执行「搜索 → 投递 --limit 5 --submit」（每平台一个线程/子进程，各用自己平台的
+   Chrome 窗口与标签页；单平台内节奏不变，总耗时 = 最慢的平台 ≈ 8~10 分钟，而不是四平台相加的 ~27 分钟；
+  applications.json / skill_health.json 写入走 core.file_lock + 合并保存，防止并行互相覆盖）
+→ 同步投递状态 → 自我评价 → 【第 4 步 异常判定 & 自动介入】→ 通过 QQ 官方机器人（qq-notify）把本次执行总结发给用户。
 
 异常判定 & 自动介入：
   每次运行结束时先做「判定」（judge_problems）：脚本非零退出/超时/异常、skill_health 改版预警
@@ -38,7 +41,9 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
 from pathlib import Path
 
@@ -75,18 +80,21 @@ def is_cn_workday(d: date) -> bool:
 
 
 class _Log:
+    _lock = threading.Lock()  # 四平台并行时多线程共用同一个日志文件
+
     def __init__(self) -> None:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         self.path = LOG_DIR / f"{datetime.now().strftime('%Y-%m-%d')}.log"
 
     def __call__(self, msg: str) -> None:
         line = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
-        print(line, flush=True)
-        try:
-            with open(self.path, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
-        except Exception:  # noqa: BLE001
-            pass
+        with _Log._lock:
+            print(line, flush=True)
+            try:
+                with open(self.path, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def run_script(script: str, args: list[str], log: _Log, timeout: int, tail: int = 25) -> tuple[int, str]:
@@ -662,6 +670,27 @@ def _finish_notify(ctx: dict, args, log: _Log, t0: float) -> None:
 
 # ---------------------------------------------------------------- 主流程
 
+def _platform_chain(key: str, name: str, s_script: str, a_script: str, args, log: _Log) -> dict:
+    """一个平台的「搜索 → 投递」链路（四个平台并行跑；单平台内仍串行、节奏不变）。
+
+    每个平台有自己的 Chrome 窗口/标签页（同一个常驻 Chrome 进程里），互不干扰；
+    并行后总耗时 = 最慢的那个平台，而不是四个平台相加。
+    """
+    t0 = time.monotonic()
+    out: dict = {"key": key, "name": name, "search_out": "", "apply_out": ""}
+    log(f"--- {name}：搜索筛选 ---")
+    _, s_out = run_script(s_script, [], log, timeout=600, tail=6)
+    out["search_out"] = s_out
+    log(f"--- {name}：{'演练' if args.dry_run else '真实投递'}（最多 {args.limit} 个） ---")
+    a_args = ["--limit", str(args.limit)] + ([] if args.dry_run else ["--submit"])
+    _, a_out = run_script(a_script, a_args, log, timeout=1500, tail=20)
+    out["apply_out"] = a_out
+    out["duration_s"] = round(time.monotonic() - t0, 1)
+    log(f"--- {name}：链路完成（耗时 {_fmt_duration(time.monotonic() - t0)}） ---")
+    return out
+
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=5, help="每个平台本次投递数量（默认 5）")
@@ -740,17 +769,23 @@ def main() -> int:
         log("--- 第 1 步：刷新用户画像（平台在线简历 + 期望职位） ---")
         run_script("profile.py", ["--refresh"], log, timeout=320, tail=10)
 
-        # 第 2 步：各平台 搜索 → 投递
+        # 第 2 步：各平台「搜索 → 投递」——四个平台并行（各用自己平台的窗口/标签页；单平台内仍串行、节奏不变）
         before = _applied_keys()
         ctx["_before_keys"] = before
-        for key, name, s_script, a_script in selected:
-            if name in not_logged:
-                continue
-            log(f"--- {name}：搜索筛选 ---")
-            run_script(s_script, [], log, timeout=600, tail=6)
-            log(f"--- {name}：{'演练' if args.dry_run else '真实投递'}（最多 {args.limit} 个） ---")
-            a_args = ["--limit", str(args.limit)] + ([] if args.dry_run else ["--submit"])
-            run_script(a_script, a_args, log, timeout=1500, tail=20)
+        active = [(k, n, s, a) for (k, n, s, a) in selected if n not in not_logged]
+        if active:
+            log(f"--- 第 2 步：{len(active)} 个平台并行执行（搜索 → 投递） ---")
+            t_par = time.monotonic()
+            with ThreadPoolExecutor(max_workers=len(active), thread_name_prefix="pf") as ex:
+                futs = {ex.submit(_platform_chain, k, n, s, a, args, log): (k, n) for (k, n, s, a) in active}
+                for fut in as_completed(futs):
+                    key, name = futs[fut]
+                    try:
+                        fut.result()
+                    except Exception as exc:  # noqa: BLE001
+                        _STEP_ISSUES.append(f"{name} 平台链路异常：{type(exc).__name__}: {exc}")
+                        log(f"[ERROR] {name} 平台链路异常：{type(exc).__name__}: {exc}")
+            log(f"--- 第 2 步：全部平台完成，并行段耗时 {_fmt_duration(time.monotonic() - t_par)} ---")
 
         apps_after = _apps_snapshot()
         after = {k for k, v in apps_after.items() if isinstance(v, dict) and v.get("status") == "submitted"}
