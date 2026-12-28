@@ -38,5 +38,13 @@
       "enabled": false,
       "script": "path/to/qq-notify/notify.py"
     }
+  },
+  "intervention": {
+    "enabled": true,
+    "claude_cmd": "claude",
+    "timeout_seconds": 900,
+    "max_budget_usd": 3.0,
+    "permission_mode": "acceptEdits",
+    "allowed_tools": "Read,Edit,Write,Glob,Grep,Bash"
   }
 }

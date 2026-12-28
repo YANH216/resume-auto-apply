@@ -117,10 +117,26 @@ $py = ".venv\Scripts\python.exe"
 
 - **SKILL**：`~/.claude/skills/resume-auto-apply\SKILL.md`（含 `references/platforms.md`、`references/rules.md`）。说“自动投简历”即可触发：`start.py` 打开四个平台并引导登录 + 四窗口 2×2 平铺（已登录直接继续）→ 第 0.5 步 `send_resumes.py`（最近 14 天沟通的岗位：索要简历发简历一次 / 单纯聊天回自动回复语一次）→ `profile.py --refresh` 刷新用户画像（**在线简历 + 期望职位**，规则自动随简历变化）→ 四平台搜索/演练/投递（**每个招聘平台一个子代理并行执行**）。若出现 `[SKILL_UPDATE_NEEDED]` 说明平台改版或策略变化，需要按 `references/platforms.md` 更新选择器/流程。
 - **自动化（Windows 计划任务）**：任务名 `JobApplyAutoTwiceDaily`，每周一~周五 **10:00 与 15:00** 运行 `.venv\Scripts\pythonw.exe -X utf8 auto_run.py`（工作目录本目录；`register_task.py` 注册）。
-  - `auto_run.py`：中国工作日判断（`chinese_calendar`，法定节假日/调休；非工作日跳过）→ `start.py` 检查登录并四平台窗口 2×2 平铺（未登录的平台本次跳过并记日志）→ **第 0.5 步 `send_resumes.py --platform <key> --submit`（每平台一个独立子任务：仅最近 14 天沟通的岗位——对方索要简历就发简历（每岗位一次）；对方单纯聊天就回自动回复语（每岗位一次））** → `profile.py --refresh` → 四平台各自 `*_search.py` + `*_apply.py --limit 5 --submit` → `sync_outcomes.py` → `self_eval.py` → **QQ 执行总结通知**（见下节）。
+  - `auto_run.py`：中国工作日判断（`chinese_calendar`，法定节假日/调休；非工作日跳过）→ `start.py` 检查登录并四平台窗口 2×2 平铺（未登录的平台本次跳过并记日志）→ **第 0.5 步 `send_resumes.py --platform <key> --submit`（每平台一个独立子任务：仅最近 14 天沟通的岗位——对方索要简历就发简历（每岗位一次）；对方单纯聊天就回自动回复语（每岗位一次））** → `profile.py --refresh` → 四平台各自 `*_search.py` + `*_apply.py --limit 5 --submit` → `sync_outcomes.py` → `self_eval.py` → **第 4 步 异常判定 & 自动介入**（见下节）→ **QQ 执行总结通知**（见下节）。
   - **平台子代理**：在 Claude Code 里执行投递任务时（SKILL 标准流程），主代理为 4 个平台各启动一个子代理（Agent 工具，并行）分别负责该平台的 `send_resumes.py --platform <key>` → 搜索 → 演练/投递，主代理只做登录、画像、汇总确认和复盘（详见 SKILL.md 的「平台子代理」）。定时任务没有 Claude 子代理，由脚本按平台逐个以独立子进程执行同样的链路。
-  - 日志 `data/auto_runs/YYYY-MM-DD.log`、状态 `data/auto_status.json`、改版预警 `data/skill_health.json`。
-  - 演练：`python auto_run.py --dry-run --limit 1 --force --platforms liepin`；停用：`Unregister-ScheduledTask -TaskName JobApplyAutoTwiceDaily`；不发 QQ 通知：加 `--no-notify`。
+  - 日志 `data/auto_runs/YYYY-MM-DD.log`、状态 `data/auto_status.json`、改版预警 `data/skill_health.json`；自动介入另有 `data/auto_runs/interventions.jsonl` 和 `data/auto_runs/interventions/`。
+  - 演练：`python auto_run.py --dry-run --limit 1 --force --platforms liepin`；停用：`Unregister-ScheduledTask -TaskName JobApplyAutoTwiceDaily`；不发 QQ 通知：加 `--no-notify`；本次异常也不自动介入：加 `--no-intervention`。
+
+## 异常判定 & 自动介入（auto_run.py 第 4 步）
+
+- **判定（`judge_problems`）**：每次运行结束时汇总本次的问题——
+  - 脚本问题：子进程非零退出 / 超时 / 异常（`_STEP_ISSUES`）、`send_resumes.py` 的「处理异常」行、未捕获异常；
+  - 改版预警（`data/skill_health.json` 本次新增）：`投递流程异常（blocked_by_captcha / error_*）`、搜索页解析不到岗位卡片、在线简历读不到、聊天会话列表打不开等；
+  - 未登录平台：只记日志/QQ 总结（需要用户扫码），**不触发**自动介入。
+- **介入（`run_intervention`）**：判定有可修复问题 → 无头启动一次 Claude Code（`claude -p`，工作目录=本项目），把问题清单（JSON）+ 本次日志路径 + 必读的 `~/.claude/skills/resume-auto-apply/SKILL.md`（含 references、铁律）交给它：读日志判根因 → 最小改动修代码/选择器 → 先演练确认 → 用现有脚本复跑失败步骤或受影响岗位（真实投递复跑属于定时任务授权范围；本次是演练模式时复跑不加 `--submit`）。要求最终回复固定格式：`结论 / 根因 / 处理 / 验证`。
+  - 参数（`config.json → intervention`，缺省用代码默认）：`enabled=true`、`claude_cmd="claude"`、`timeout_seconds=900`、`max_budget_usd=3.0`、`permission_mode="acceptEdits"`、`allowed_tools="Read,Edit,Write,Glob,Grep,Bash"`、`skill_md`（可选）；内层带环境变量 `JOBAPPLY_INTERVENTION_ACTIVE=1` 防递归，`--no-intervention` 可单次关闭。
+  - 介入期间若补投了岗位，会刷新本次「新投递」统计（QQ 总结/状态文件）。
+  - 注意：会调用本机 Claude Code CLI，消耗 Claude Code 的 token/额度（只在有异常时触发；已按用户确认采用「完整介入」权限模式）。
+- **日志（全部落盘）**：
+  - 当天日志 `data/auto_runs/YYYY-MM-DD.log` 的 `[JUDGE] …` 行：判定结果、问题清单、介入启动/结束（status / 耗时 / turns / cost / session_id）、Claude 结论逐行、报告路径；
+  - `data/auto_runs/interventions.jsonl`（追加）：每次介入一条 JSON（时间、触发问题、status、exit_code、duration_s、num_turns、cost_usd、session_id、permission_denials、result 全文、stderr 末尾）；
+  - `data/auto_runs/interventions/<时间>_<status>.md`：一次介入一份可读报告（问题清单 + Claude 的结论/根因/处理/验证）；
+  - QQ 总结新增「🤖 自动介入（已介入）：结论…｜根因…」行；`data/auto_status.json` 也记录最近介入摘要。
 
 ## QQ 执行总结通知（auto_run.py 定时任务）
 
@@ -133,7 +149,7 @@ $py = ".venv\Scripts\python.exe"
   ```
 
   - `enabled=false` 或缺省 → 不发送；`--no-notify` 可让单次运行不发；`to` 可选（覆盖 qq-notify 里的 openid）。
-- 总结内容：时间与耗时、登录/未登录平台、第 0.5 步对方消息处理、本次新投递数量（按平台）与岗位明细（平台｜岗位｜公司｜薪资）、自我评价（匹配度 / 邀约概率 / 校准系数）、改版预警（`skill_health`）、异常步骤 / 中断错误。**只发统计与岗位信息，不发简历原文、联系方式等个人信息。**
+- 总结内容：时间与耗时、登录/未登录平台、第 0.5 步对方消息处理、本次新投递数量（按平台）与岗位明细（平台｜岗位｜公司｜薪资）、自我评价（匹配度 / 邀约概率 / 校准系数）、改版预警（`skill_health`）、异常步骤 / 中断错误、自动介入结果（如有，见上节）。**只发统计与岗位信息，不发简历原文、联系方式等个人信息。**
 - 标题示例：`自动投递 12-28 10:00 完成：新投递 5 个`；有异常时 `自动投递 12-28 10:00 完成（有异常）：…`；异常中断时 `自动投递 12-28 10:00 异常中断：…`。
 - 通知失败不影响任务本身（`[QQ] …` 记在 `data/auto_runs/YYYY-MM-DD.log`）；发送结果记录在 `E:\workspace\qq-notify\sent.log`。
 

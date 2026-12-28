@@ -4,7 +4,17 @@
 流程：工作日判断 → start.py 打开四平台并检查登录（未登录的平台本次跳过并记日志）
 → 【第 0.5 步】send_resumes.py：处理「上一轮投递之后」对方索要简历的会话（每平台一个独立子任务）
 → profile.py 刷新画像（在线简历 + 期望职位）→ 四平台各自「搜索 → 投递 --limit 5 --submit」
-→ 同步投递状态 → 自我评价 → 通过 QQ 官方机器人（qq-notify）把本次执行总结发给用户。
+→ 同步投递状态 → 自我评价 → 【异常判定 & 自动介入】→ 通过 QQ 官方机器人（qq-notify）把本次执行总结发给用户。
+
+异常判定 & 自动介入：
+  每次运行结束时先做「判定」（judge_problems）：脚本非零退出/超时/异常、skill_health 改版预警
+  （投递流程异常 blocked_by_captcha / error_*、搜索页解析不到岗位卡片、在线简历读不到、会话列表打不开…）、
+  未捕获异常等。发现问题就无头启动一次 Claude Code（claude -p，工作目录=本项目），把问题清单和日志路径
+  交给它：读 SKILL.md / references（含铁律）与本次日志 → 判断根因 → 最小改动修复 → 演练确认 → 复跑失败步骤。
+  单次限时 / 预算上限；每次介入都写日志：当天日志的 [JUDGE] 行、data/auto_runs/interventions.jsonl、
+  data/auto_runs/interventions/<时间>.md（问题清单 + Claude 的结论/根因/处理/验证），并写进 QQ 总结。
+  只有登录失效（需用户扫码）不触发自动介入。--no-intervention 可单次关闭；
+  config.json → intervention 可调开关/超时/预算/权限参数。
 
 QQ 通知配置：config.json → notify.qq（enabled / script，script 指向 qq-notify 的 notify.py）。
 无论成功、失败还是异常中断，结束时都会尝试发送总结；通知失败只记日志，不影响任务结果。
@@ -16,6 +26,7 @@ QQ 通知配置：config.json → notify.qq（enabled / script，script 指向 q
     python -X utf8 auto_run.py --platforms liepin zhaopin   # 只跑指定平台
     python -X utf8 auto_run.py --only-resume  # 只处理对方索要简历
     python -X utf8 auto_run.py --no-notify    # 本次不发送 QQ 总结
+    python -X utf8 auto_run.py --no-intervention  # 本次异常也不启动自动介入
 日志：data/auto_runs/YYYY-MM-DD.log ；状态：data/auto_status.json
 """
 
@@ -25,6 +36,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from datetime import date, datetime
@@ -37,6 +49,10 @@ STATUS_FILE = ROOT / "data" / "auto_status.json"
 APPS_FILE = ROOT / "data" / "applications.json"
 HEALTH_FILE = ROOT / "data" / "skill_health.json"
 CONFIG_FILE = ROOT / "config.json"
+INTERV_LOG = LOG_DIR / "interventions.jsonl"
+INTERV_DIR = LOG_DIR / "interventions"
+SKILL_MD = Path.home() / ".claude" / "skills" / "resume-auto-apply" / "SKILL.md"
+INTERV_ENV_FLAG = "JOBAPPLY_INTERVENTION_ACTIVE"
 
 PLATFORMS = [
     ("liepin", "猎聘", "search.py", "apply.py"),
@@ -144,6 +160,351 @@ def _new_health_events(since_iso: str) -> list[dict]:
         return [e for e in events if isinstance(e, dict) and str(e.get("ts", "")) >= since_iso]
     except Exception:  # noqa: BLE001
         return []
+
+
+# ---------------------------------------------------------------- 异常判定 & 自动介入（无头 Claude Code）
+
+def _intervention_cfg() -> dict:
+    """读取 config.json → intervention（都可省略，代码里有默认值）。"""
+    try:
+        cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
+        it = (cfg.get("intervention") if isinstance(cfg, dict) else None) or {}
+        return it if isinstance(it, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def judge_problems(ctx: dict) -> list[dict]:
+    """异常判定：把本次运行里的「问题」收集成统一结构（空列表 = 流程正常）。"""
+    problems: list[dict] = []
+    for e in ctx.get("health_events") or []:
+        problems.append({
+            "kind": "health",
+            "platform": str(e.get("platform") or ""),
+            "reason": str(e.get("reason") or "")[:120],
+            "detail": str(e.get("detail") or "")[:300],
+            "ts": str(e.get("ts") or ""),
+        })
+    for issue in ctx.get("issues") or []:
+        problems.append({"kind": "step_issue", "detail": str(issue)[:300]})
+    for name in ctx.get("not_logged") or []:
+        problems.append({"kind": "login_required", "platform": str(name),
+                         "detail": f"{name} 未登录（需要用户扫码，不能自动修复）"})
+    if ctx.get("error"):
+        problems.append({"kind": "fatal", "detail": str(ctx["error"])[:300]})
+    seen: set[tuple] = set()
+    out: list[dict] = []
+    for p in problems:
+        key = (p.get("kind"), p.get("platform"), p.get("reason"), p.get("detail"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
+    return out
+
+
+def _fmt_problem(p: dict) -> str:
+    return "｜".join(str(x) for x in (
+        p.get("kind") or "?",
+        p.get("platform") or "",
+        p.get("reason") or "",
+        (p.get("detail") or "")[:160],
+    ) if x)
+
+
+def _claude_exe(cfg: dict) -> str:
+    cmd = str(cfg.get("claude_cmd") or "claude")
+    w = shutil.which(cmd)
+    if w:
+        return w
+    if os.name == "nt":  # 计划任务环境 PATH 兜底：npm 全局目录
+        cand = Path.home() / "AppData" / "Roaming" / "npm" / "claude.cmd"
+        if cand.exists():
+            return str(cand)
+    return cmd
+
+
+def _parse_claude_json(out: str) -> dict:
+    """解析 `claude -p --output-format json` 的输出（容错：输出里可能夹了别的行）。"""
+    s = (out or "").strip()
+    if not s:
+        return {}
+    try:
+        d = json.loads(s)
+        return d if isinstance(d, dict) else {}
+    except Exception:  # noqa: BLE001
+        pass
+    for ln in reversed(s.splitlines()):
+        ln = ln.strip()
+        if ln.startswith("{") and ln.endswith("}"):
+            try:
+                d = json.loads(ln)
+                if isinstance(d, dict):
+                    return d
+            except Exception:  # noqa: BLE001
+                continue
+    return {}
+
+
+def build_intervention_prompt(ctx: dict, problems: list[dict], cfg: dict) -> str:
+    started: datetime = ctx["started"]
+    log_path = LOG_DIR / f"{started.strftime('%Y-%m-%d')}.log"
+    skill_md = Path(str(cfg.get("skill_md") or SKILL_MD))
+    mode = "演练（dry-run，不真实投递）" if ctx.get("mode") == "dry_run" else "真实投递"
+    lines = [
+        "你是「自动投递定时任务」的异常自动介入代理。auto_run.py 刚跑完一轮，判定机制发现了下面的问题，"
+        "需要你介入：判断哪里出了问题，然后当场解决。",
+        "没有人实时看你的输出；只有你的最终回复会被记录进日志并随 QQ 总结发给用户，所以要写清楚你做了什么。",
+        "",
+        f"- 本次运行：{started:%Y-%m-%d %H:%M} 开始｜模式：{mode}｜每平台上限 {ctx.get('limit')} 个｜"
+        f"本次新投递 {len(ctx.get('new_keys') or [])} 个。",
+        f"- 工作目录：{ROOT}（Python：.venv\\Scripts\\python.exe，所有命令加 -X utf8；Chrome 常驻 9333 端口）。",
+        f"- 本次完整运行日志：{log_path}",
+        f"- 改版预警 / 健康事件：{HEALTH_FILE}；投递记录：{APPS_FILE}（看 log 字段里本次的条目即可，不要读简历原文）。",
+        f"- 截图目录：{ROOT / 'data' / 'screenshots'}；状态：{STATUS_FILE}",
+        f"- 技能说明（必读，含铁律与平台细节）：{skill_md}，以及同目录 references\\platforms.md、references\\rules.md。",
+        "",
+        "判定机制发现的问题（JSON）：",
+        json.dumps(problems, ensure_ascii=False, indent=2),
+        "",
+        "要求：",
+        "1. 先读 SKILL.md + references 与本次日志 / skill_health.json，判断根因；必要时用现有工具查现场"
+        "（recon.py、diag.py，或直接用项目里的 core.Chrome 连常驻 Chrome 查页面）。",
+        "2. 遵守 SKILL 铁律：隐私红线（个人信息只能发往猎聘/BOSS/智联/前程无忧四个网站，绝不外传任何第三方）；"
+        "不碰密码；不删 data/profiles；不做破坏性 git 操作；不要改 config.json 里与本次问题无关的配置。",
+        "3. 若根因是网站改版 / 选择器失效 / 验证码风控 / 脚本 bug：做最小必要修改（代码、选择器、文档），"
+        "先演练（不加 --submit）确认，再用现有脚本复跑失败的步骤或受影响的岗位"
+        "（本定时任务本来就授权真实投递；但若本次是演练模式，复跑时不要加 --submit）。",
+        "4. 若需要用户亲自处理（例如扫码登录、人工验证码）：不要尝试绕过登录，说明清楚即可。",
+        "5. 不要运行 auto_run.py，不要自己发 QQ 通知（外层会发）。同一个失败动作不要反复重试超过 2 次；"
+        "无法当场解决就停下来说明原因与建议。",
+        "6. 如果改了代码/文档，逐条写清楚改了哪个文件、怎么改的；如果复跑了脚本，写清楚命令与结果。",
+        "",
+        "最终回复请严格按这个格式（纯文本，不要代码块）：",
+        "结论：已解决 / 部分解决 / 无法解决 / 需用户处理",
+        "根因：……",
+        "处理：……",
+        "验证：……",
+    ]
+    return "\n".join(lines)
+
+
+def _intervention_summary_line(rec: dict) -> str:
+    """把介入结果压成一行，给日志 / QQ 总结用。"""
+    text = (rec.get("result") or "").strip()
+    parts: list[str] = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith(("结论：", "结论:", "根因：", "根因:")):
+            parts.append(s[:100])
+        if len(parts) >= 2:
+            break
+    line = "｜".join(parts) if parts else " ".join(text.split())[:140]
+    if rec.get("status") == "timeout":
+        line = "（超时未完成）" + line
+    elif rec.get("status") == "error" and not line:
+        line = "（介入运行出错）" + str(rec.get("error") or "")[:100]
+    return line[:220]
+
+
+def run_intervention(ctx: dict, problems: list[dict], cfg: dict, log: _Log) -> dict:
+    """启动一次无头 Claude Code 介入：诊断 → 修复 → 复跑；全程写日志（当天日志 + jsonl + md 报告）。"""
+    timeout = int(cfg.get("timeout_seconds") or 900)
+    budget = cfg.get("max_budget_usd")
+    prompt = build_intervention_prompt(ctx, problems, cfg)
+    exe = _claude_exe(cfg)
+    cmd = [
+        exe, "-p", "--output-format", "json",
+        "--permission-mode", str(cfg.get("permission_mode") or "acceptEdits"),
+        "--allowedTools", str(cfg.get("allowed_tools") or "Read,Edit,Write,Glob,Grep,Bash"),
+    ]
+    if budget:
+        cmd += ["--max-budget-usd", str(budget)]
+    log(f"[JUDGE] 启动自动介入：claude -p（限时 {timeout}s，预算上限 ${budget}）…")
+    t0 = time.monotonic()
+    env = os.environ.copy()
+    env[INTERV_ENV_FLAG] = "1"  # 防止内层再触发介入 / 误跑 auto_run 介入
+    out, err, rc = "", "", None
+    status = "done"
+    try:
+        p = subprocess.Popen(
+            cmd, cwd=str(ROOT), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", env=env,
+        )
+        try:
+            out, err = p.communicate(input=prompt, timeout=timeout)
+            rc = p.returncode
+        except subprocess.TimeoutExpired:
+            status = "timeout"
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                out, err = p.communicate(timeout=10)
+            except Exception:  # noqa: BLE001
+                out, err = "", ""
+            rc = p.returncode
+    except Exception as exc:  # noqa: BLE001
+        status = "error"
+        err = f"{type(exc).__name__}: {exc}"
+    elapsed = round(time.monotonic() - t0, 1)
+    data = _parse_claude_json(out or "")
+    result_text = str(data.get("result") or "").strip()
+    if not result_text:
+        result_text = ((out or "") + "\n" + (err or "")).strip()[:3000]
+    if status != "timeout":
+        status = "error" if (rc not in (0, None) or data.get("is_error")) else "done"
+    rec: dict = {
+        "ts": datetime.now().isoformat(timespec="seconds"),
+        "run_started": ctx["started"].isoformat(timespec="seconds"),
+        "mode": ctx.get("mode"),
+        "status": status,
+        "exit_code": rc,
+        "duration_s": elapsed,
+        "is_error": data.get("is_error"),
+        "num_turns": data.get("num_turns"),
+        "cost_usd": data.get("total_cost_usd"),
+        "session_id": data.get("session_id"),
+        "permission_denials": data.get("permission_denials"),
+        "problems": problems,
+        "result": result_text[:8000],
+        "stderr_tail": (err or "").strip()[-500:],
+    }
+    log(f"[JUDGE] 自动介入结束：status={status}｜耗时 {elapsed}s｜turns={rec['num_turns']}｜"
+        f"cost=${rec['cost_usd']}｜session={rec['session_id']}")
+    for ln in result_text.splitlines()[:24]:
+        log("[JUDGE]     " + ln[:280])
+
+    # 1) 结构化日志（追加 jsonl）
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(INTERV_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[JUDGE] 写 interventions.jsonl 失败：{exc}")
+    # 2) 本次介入的 Markdown 报告
+    try:
+        INTERV_DIR.mkdir(parents=True, exist_ok=True)
+        rp = INTERV_DIR / f"{datetime.now().strftime('%Y-%m-%d_%H%M%S')}_{status}.md"
+        md = [
+            f"# 自动介入报告 {datetime.now():%Y-%m-%d %H:%M:%S}",
+            "",
+            f"- 触发问题：{len(problems)} 项；本次运行开始于 {rec['run_started']}（模式 {rec['mode']}）",
+            f"- 结果：status={status}｜耗时 {elapsed}s｜turns={rec['num_turns']}｜cost=${rec['cost_usd']}｜session={rec['session_id']}",
+            f"- 本次运行日志：{LOG_DIR / (ctx['started'].strftime('%Y-%m-%d') + '.log')}",
+            "",
+            "## 判定机制发现的问题",
+            "```json",
+            json.dumps(problems, ensure_ascii=False, indent=2),
+            "```",
+            "",
+            "## Claude 介入结论（最终回复）",
+            result_text or "（空）",
+            "",
+        ]
+        if rec.get("stderr_tail"):
+            md += ["## stderr 末尾", "```", rec["stderr_tail"], "```", ""]
+        rp.write_text("\n".join(md), encoding="utf-8")
+        rec["report_path"] = str(rp)
+        log(f"[JUDGE] 介入报告已写入：{rp}")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[JUDGE] 写介入报告失败：{exc}")
+    return rec
+
+
+def _jobs_from_keys(new_keys: list[str]) -> list[dict]:
+    apps = _apps_snapshot()
+    out: list[dict] = []
+    for key in new_keys:
+        pf = key.split(":", 1)[0]
+        rec = apps.get(key) or {}
+        out.append({
+            "platform": PLATFORM_NAMES.get(pf, pf),
+            "title": str(rec.get("title") or "").strip(),
+            "company": str(rec.get("company") or "").strip(),
+            "salary": str(rec.get("salary") or "").strip(),
+            "location": str(rec.get("location") or "").strip(),
+        })
+    return out
+
+
+def _status_counts(new_keys: list[str]) -> dict:
+    return {p[0]: sum(1 for k in new_keys if k.startswith(p[0] + ":")) for p in PLATFORMS}
+
+
+def _write_status(ctx: dict) -> None:
+    new_keys = ctx.get("new_keys") or []
+    summary = {
+        "finished_at": datetime.now().isoformat(timespec="seconds"),
+        "mode": ctx.get("mode"),
+        "limit_per_platform": ctx.get("limit"),
+        "not_logged": ctx.get("not_logged") or [],
+        "new_submitted": len(new_keys),
+        "new_submitted_by_platform": _status_counts(new_keys),
+        "new_keys": new_keys,
+    }
+    if ctx.get("interventions"):
+        summary["interventions"] = [
+            {"ts": it.get("ts"), "status": it.get("status"),
+             "summary": _intervention_summary_line(it)}
+            for it in ctx["interventions"]
+        ]
+    try:
+        STATUS_FILE.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _judge_and_intervene(ctx: dict, args, log: _Log) -> None:
+    """异常判定 → 有问题就让无头 Claude 介入现场解决；一切写日志。绝不向外抛异常。"""
+    try:
+        ctx["ended"] = datetime.now()
+        ctx["issues"] = list(_STEP_ISSUES)
+        ctx["health_events"] = _new_health_events(ctx["started"].isoformat(timespec="seconds"))
+        problems = judge_problems(ctx)
+        if not problems:
+            log("[JUDGE] 流程判定：未发现问题，无需介入")
+            return
+        log(f"[JUDGE] 流程判定：发现 {len(problems)} 项问题")
+        for p in problems:
+            log("[JUDGE]   - " + _fmt_problem(p))
+        fixable = [p for p in problems if p.get("kind") != "login_required"]
+        if not fixable:
+            log("[JUDGE] 只有登录失效类问题（需要用户扫码），不触发自动介入")
+            return
+        if getattr(args, "no_intervention", False):
+            log("[JUDGE] 指定了 --no-intervention，跳过自动介入")
+            return
+        if os.environ.get(INTERV_ENV_FLAG) == "1":
+            log(f"[JUDGE] 当前进程已是介入子会话（{INTERV_ENV_FLAG}=1），不递归介入")
+            return
+        cfg = _intervention_cfg()
+        if not cfg.get("enabled", True):
+            log("[JUDGE] config.json → intervention.enabled=false，跳过自动介入")
+            return
+        try:
+            rec = run_intervention(ctx, problems, cfg, log)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[JUDGE] 自动介入运行出错：{type(exc).__name__}: {exc}")
+            rec = {"ts": datetime.now().isoformat(timespec="seconds"), "status": "error",
+                   "problems": problems, "result": "", "error": f"{type(exc).__name__}: {exc}"[:300]}
+        ctx.setdefault("interventions", []).append(rec)
+        # 介入可能补投了岗位：刷新本次新投递统计（供 QQ 总结 / 状态文件）
+        try:
+            before = ctx.get("_before_keys")
+            if before is not None:
+                after = _applied_keys()
+                new_keys = sorted(after - before)
+                if set(new_keys) != set(ctx.get("new_keys") or []):
+                    ctx["new_keys"] = new_keys
+                    ctx["new_jobs"] = _jobs_from_keys(new_keys)
+                    log(f"[JUDGE] 介入后刷新投递统计：新投递 {len(new_keys)} 个")
+            _write_status(ctx)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[JUDGE] 介入后刷新统计失败：{exc}")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[JUDGE] 判定阶段异常：{type(exc).__name__}: {exc}")
 
 
 # ---------------------------------------------------------------- QQ 执行总结通知
@@ -272,6 +633,9 @@ def build_summary(ctx: dict) -> tuple[str, str]:
         lines.append("⚠ 异常步骤：" + "；".join(ctx["issues"][:4]))
     else:
         lines.append("异常：无")
+    for it in ctx.get("interventions") or []:
+        st = "已介入" if it.get("status") == "done" else f"介入未完成（{it.get('status')}）"
+        lines.append(f"🤖 自动介入（{st}）：{_intervention_summary_line(it)}")
     if ctx.get("error"):
         lines.append(f"⚠ 错误：{str(ctx['error'])[:300]}")
     return subject, "\n".join(lines)
@@ -304,6 +668,7 @@ def main() -> int:
     parser.add_argument("--platforms", nargs="*", default=None, help="只跑指定平台: liepin boss zhaopin job51")
     parser.add_argument("--only-resume", action="store_true", help="只执行第 0.5 步（处理对方索要简历），不刷新画像/不搜索投递")
     parser.add_argument("--no-notify", action="store_true", help="本次不发送 QQ 执行总结")
+    parser.add_argument("--no-intervention", action="store_true", help="本次异常也不启动自动介入（无头 Claude）")
     args = parser.parse_args()
 
     _STEP_ISSUES.clear()
@@ -333,6 +698,8 @@ def main() -> int:
         "issues": [],
         "error": None,
         "only_resume": bool(args.only_resume),
+        "interventions": [],
+        "_before_keys": None,  # 第 2 步开始时记录已投递 keys；--only-resume 时保持 None
     }
 
     try:
@@ -363,6 +730,7 @@ def main() -> int:
 
         if args.only_resume:
             log("=== --only-resume：只处理简历索要，结束 ===")
+            _judge_and_intervene(ctx, args, log)
             _finish_notify(ctx, args, log, t0)
             return 0
 
@@ -372,6 +740,7 @@ def main() -> int:
 
         # 第 2 步：各平台 搜索 → 投递
         before = _applied_keys()
+        ctx["_before_keys"] = before
         for key, name, s_script, a_script in selected:
             if name in not_logged:
                 continue
@@ -384,36 +753,10 @@ def main() -> int:
         apps_after = _apps_snapshot()
         after = {k for k, v in apps_after.items() if isinstance(v, dict) and v.get("status") == "submitted"}
         new_keys = sorted(after - before)
-        new_jobs: list[dict] = []
-        for key in new_keys:
-            pf = key.split(":", 1)[0]
-            rec = apps_after.get(key) or {}
-            new_jobs.append({
-                "platform": PLATFORM_NAMES.get(pf, pf),
-                "title": str(rec.get("title") or "").strip(),
-                "company": str(rec.get("company") or "").strip(),
-                "salary": str(rec.get("salary") or "").strip(),
-                "location": str(rec.get("location") or "").strip(),
-            })
         ctx["new_keys"] = new_keys
-        ctx["new_jobs"] = new_jobs
-
-        summary = {
-            "finished_at": datetime.now().isoformat(timespec="seconds"),
-            "mode": "dry_run" if args.dry_run else "submit",
-            "limit_per_platform": args.limit,
-            "not_logged": not_logged,
-            "new_submitted": len(new_keys),
-            "new_submitted_by_platform": {
-                p[0]: sum(1 for k in new_keys if k.startswith(p[0] + ":")) for p in PLATFORMS
-            },
-            "new_keys": new_keys,
-        }
-        try:
-            STATUS_FILE.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:  # noqa: BLE001
-            pass
-        log(f"=== 完成：本次新投递 {len(new_keys)} 个 | 按平台 {summary['new_submitted_by_platform']} ===")
+        ctx["new_jobs"] = _jobs_from_keys(new_keys)
+        _write_status(ctx)
+        log(f"=== 完成：本次新投递 {len(new_keys)} 个 | 按平台 {_status_counts(new_keys)} ===")
         if not_logged:
             log(f"    需要用户重新登录的平台: {'、'.join(not_logged)}")
 
@@ -425,9 +768,13 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         ctx["error"] = f"{type(exc).__name__}: {exc}"
         log(f"[ERROR] 自动投递异常中断：{ctx['error']}")
+        _judge_and_intervene(ctx, args, log)
         _finish_notify(ctx, args, log, t0)
         return 1
 
+    # 第 4 步：异常判定 → 有问题就让无头 Claude 介入（判断根因、当场修复/复跑、写日志）
+    log("--- 第 4 步：异常判定（有问题则自动介入） ---")
+    _judge_and_intervene(ctx, args, log)
     _finish_notify(ctx, args, log, t0)
     return 0
 
