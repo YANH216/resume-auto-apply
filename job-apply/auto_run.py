@@ -43,9 +43,13 @@ import shutil
 import subprocess
 import threading
 import time
+import waits
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
 from pathlib import Path
+
+import config_check
+import core
 
 ROOT = Path(__file__).resolve().parent
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
@@ -56,6 +60,9 @@ HEALTH_FILE = ROOT / "data" / "skill_health.json"
 CONFIG_FILE = ROOT / "config.json"
 INTERV_LOG = LOG_DIR / "interventions.jsonl"
 INTERV_DIR = LOG_DIR / "interventions"
+RUNS_FILE = LOG_DIR / "runs.jsonl"
+STEP_LOG_DIR = LOG_DIR / "steps"
+ACTIVE_FILE = LOG_DIR / ".active_run"
 SKILL_MD = Path.home() / ".claude" / "skills" / "resume-auto-apply" / "SKILL.md"
 INTERV_ENV_FLAG = "JOBAPPLY_INTERVENTION_ACTIVE"
 
@@ -104,13 +111,36 @@ def run_script(script: str, args: list[str], log: _Log, timeout: int, tail: int 
         p = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=timeout)
         out = (p.stdout or "") + (p.stderr or "")
-        for line in out.splitlines()[-tail:]:
+        show = tail
+        full_path = None
+        if p.returncode != 0:
+            # 失败时完整输出落盘，日志里多打一些尾部（之前只留 25 行，早期报错会被截掉）
+            try:
+                STEP_LOG_DIR.mkdir(parents=True, exist_ok=True)
+                full_path = STEP_LOG_DIR / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{Path(script).stem}.log"
+                full_path.write_text(out or "（无输出）", encoding="utf-8")
+            except Exception:  # noqa: BLE001
+                full_path = None
+            show = max(tail, 80)
+        for line in out.splitlines()[-show:]:
             log("    " + line[:280])
         if p.returncode != 0:
             _STEP_ISSUES.append(f"{script} {' '.join(args)} 退出码 {p.returncode}".replace("  ", " "))
+            if full_path:
+                log(f"    [LOG] {script} 完整输出：{full_path}")
         return p.returncode, out
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         log(f"    [TIMEOUT] {script} 超过 {timeout} 秒")
+        try:
+            STEP_LOG_DIR.mkdir(parents=True, exist_ok=True)
+            full_path = STEP_LOG_DIR / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{Path(script).stem}_timeout.log"
+            partial = ((exc.stdout or b"") if isinstance(exc.stdout, bytes) else (exc.stdout or "")) + ((exc.stderr or b"") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
+            if isinstance(partial, bytes):
+                partial = partial.decode("utf-8", errors="replace")
+            full_path.write_text(str(partial or "（超时无输出）"), encoding="utf-8")
+            log(f"    [LOG] {script} 超时前输出：{full_path}")
+        except Exception:  # noqa: BLE001
+            pass
         _STEP_ISSUES.append(f"{script} 超时（>{timeout}s）")
         return 1, ""
     except Exception as exc:  # noqa: BLE001
@@ -170,6 +200,124 @@ def _new_health_events(since_iso: str) -> list[dict]:
         return []
 
 
+# ---------------------------------------------------------------- 运行记录 & 错过时段补跑
+
+def _scheduled_slots(d: date) -> list[tuple[int, str]]:
+    """当天计划时段：工作日 10:00 / 15:00（非工作日为空）。"""
+    if not is_cn_workday(d):
+        return []
+    return [(10, "10:00"), (15, "15:00")]
+
+
+def _slot_for_start(started: datetime) -> str:
+    """按启动时间归类本次运行属于哪个计划时段（9~13 点=10:00 时段，14~21 点=15:00 时段，其余 manual）。"""
+    h = started.hour
+    if 9 <= h < 13:
+        return "10:00"
+    if 14 <= h < 21:
+        return "15:00"
+    return "manual"
+
+
+def _load_runs(day: str | None = None) -> list[dict]:
+    out: list[dict] = []
+    try:
+        if not RUNS_FILE.exists():
+            return out
+        for ln in RUNS_FILE.read_text(encoding="utf-8").splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                r = json.loads(ln)
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(r, dict):
+                continue
+            if day and str(r.get("date") or "") != day:
+                continue
+            out.append(r)
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _append_run_record(ctx: dict, args, t0: float) -> None:
+    started: datetime = ctx["started"]
+    rec = {
+        "date": started.strftime("%Y-%m-%d"),
+        "started": started.isoformat(timespec="seconds"),
+        "finished": datetime.now().isoformat(timespec="seconds"),
+        "slot": "catch_up" if getattr(args, "catch_up", False) else _slot_for_start(started),
+        "catch_up": bool(getattr(args, "catch_up", False)),
+        "catch_up_for": ctx.get("catch_up_for"),
+        "mode": ctx.get("mode"),
+        "new_submitted": len(ctx.get("new_keys") or []),
+        "issues": len(ctx.get("issues") or []),
+        "error": (str(ctx.get("error") or ""))[:200],
+        "duration_s": round(time.monotonic() - t0, 1),
+    }
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(RUNS_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _catch_up_target(now: datetime) -> str | None:
+    """错过时段补跑：只检查「当前应执行的最新时段」是否已有运行记录。
+
+    - 10:00~14:59：最新时段是 10:00；15:00 之后：最新时段是 15:00。
+    - 当天任何一次运行（含 10:00 之后的手动/补跑）覆盖了最新时段就不再补，避免重复跑。
+    返回 '10:00' / '15:00' / None。
+    """
+    slots = _scheduled_slots(now.date())
+    due = [(h, label) for h, label in slots if now.hour >= h]
+    if not due:
+        return None
+    latest = due[-1][1]
+    today_runs = _load_runs(now.strftime("%Y-%m-%d"))
+    for r in today_runs:
+        if r.get("catch_up") or r.get("slot") == latest:
+            return None
+        # 最新时段之后开始的任何一次运行都视为已覆盖（例如 19:05 手动补跑算覆盖 15:00）
+        try:
+            st = datetime.fromisoformat(str(r.get("started") or ""))
+        except Exception:  # noqa: BLE001
+            st = None
+        if st is not None:
+            slot_h = 15 if latest == "15:00" else 10
+            if st.hour >= slot_h and st.strftime("%Y-%m-%d") == now.strftime("%Y-%m-%d"):
+                return None
+    return latest
+
+
+def _active_run_recent(minutes: int = 30) -> bool:
+    """是否已有另一个 auto_run 正在运行（.active_run 标记较新）。"""
+    try:
+        if not ACTIVE_FILE.exists():
+            return False
+        return (time.time() - ACTIVE_FILE.stat().st_mtime) < minutes * 60
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _mark_active(ctx: dict) -> None:
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        ACTIVE_FILE.write_text(json.dumps({"pid": os.getpid(), "started": ctx["started"].isoformat(timespec="seconds")}), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _clear_active() -> None:
+    try:
+        ACTIVE_FILE.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 # ---------------------------------------------------------------- 异常判定 & 自动介入（无头 Claude Code）
 
 def _intervention_cfg() -> dict:
@@ -182,24 +330,44 @@ def _intervention_cfg() -> dict:
         return {}
 
 
+_ENV_ONLY_HEALTH = (
+    "blocked_by_captcha", "验证码", "滑块", "访问验证",
+    "职位已下线", "职位关闭", "job_closed", "已招满",
+)
+
+
+def _health_intervenable(reason: str) -> bool:
+    """环境类问题（验证码/登录/职位关闭）不是脚本 bug，不触发无头 Claude 介入；其余选择器/解析类才介入。"""
+    r = str(reason or "")
+    if any(k in r for k in _ENV_ONLY_HEALTH):
+        return False
+    return True
+
+
 def judge_problems(ctx: dict) -> list[dict]:
-    """异常判定：把本次运行里的「问题」收集成统一结构（空列表 = 流程正常）。"""
+    """异常判定：把本次运行里的「问题」收集成统一结构（空列表 = 流程正常）。
+
+    每条带 `intervenable`：True = 值得交给自动介入（脚本/选择器/解析类 bug、步骤异常、fatal）；
+    False = 环境/需人工处理（登录失效、验证码/滑块、职位下线）。
+    """
     problems: list[dict] = []
     for e in ctx.get("health_events") or []:
+        reason = str(e.get("reason") or "")[:120]
         problems.append({
             "kind": "health",
             "platform": str(e.get("platform") or ""),
-            "reason": str(e.get("reason") or "")[:120],
+            "reason": reason,
             "detail": str(e.get("detail") or "")[:300],
             "ts": str(e.get("ts") or ""),
+            "intervenable": _health_intervenable(reason),
         })
     for issue in ctx.get("issues") or []:
-        problems.append({"kind": "step_issue", "detail": str(issue)[:300]})
+        problems.append({"kind": "step_issue", "detail": str(issue)[:300], "intervenable": True})
     for name in ctx.get("not_logged") or []:
         problems.append({"kind": "login_required", "platform": str(name),
-                         "detail": f"{name} 未登录（需要用户扫码，不能自动修复）"})
+                         "detail": f"{name} 未登录（需要用户扫码，不能自动修复）", "intervenable": False})
     if ctx.get("error"):
-        problems.append({"kind": "fatal", "detail": str(ctx["error"])[:300]})
+        problems.append({"kind": "fatal", "detail": str(ctx["error"])[:300], "intervenable": True})
     seen: set[tuple] = set()
     out: list[dict] = []
     for p in problems:
@@ -254,11 +422,81 @@ def _parse_claude_json(out: str) -> dict:
     return {}
 
 
-def build_intervention_prompt(ctx: dict, problems: list[dict], cfg: dict) -> str:
+# ---------------------------------------------------------------- 介入前的脱敏诊断（个人信息不外传）
+
+_RE_PHONE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+_RE_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def _redact_terms() -> list[str]:
+    """从本地 config 里取出需要脱敏的姓名等词（不把 config.json 交给模型）。"""
+    terms: list[str] = []
+    try:
+        cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
+        privacy = (cfg.get("privacy") or {}) if isinstance(cfg, dict) else {}
+        terms.extend(str(x) for x in (privacy.get("redact_terms") or []) if str(x).strip())
+        apply_cfg = (cfg.get("apply") or {}) if isinstance(cfg, dict) else {}
+        for text in (str(apply_cfg.get("ai_note") or ""), str((apply_cfg.get("auto_reply") or {}).get("text") or "")):
+            m = re.search(r"我是\s*(.+?)(?:\s*(?:利用|开发|[，,。；;\s]))", text)
+            if m and m.group(1) not in terms:
+                terms.append(m.group(1))
+    except Exception:  # noqa: BLE001
+        pass
+    return [t for t in dict.fromkeys(terms) if len(t.strip()) >= 1]
+
+
+def _redact(text: str) -> str:
+    """脱敏：手机号 / 邮箱 / 姓名（来自本地 config 自动提取）。"""
+    s = str(text or "")
+    s = _RE_PHONE.sub("<手机号>", s)
+    s = _RE_EMAIL.sub("<邮箱>", s)
+    for t in _redact_terms():
+        s = s.replace(t, "<姓名>")
+    return s
+
+
+def _write_diag(ctx: dict, problems: list[dict], cfg: dict) -> Path:
+    """写脱敏诊断摘要给介入代理看（只含问题清单 + 本次日志脱敏尾段），不把完整日志/简历/联系方式交给模型。"""
     started: datetime = ctx["started"]
     log_path = LOG_DIR / f"{started.strftime('%Y-%m-%d')}.log"
+    tail_lines: list[str] = []
+    try:
+        if log_path.exists():
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            # 只取本次运行开始之后的日志
+            marker = f"=== 自动投递开始 | {started:%Y-%m-%d %H:%M}"
+            start_i = 0
+            for i, ln in enumerate(lines):
+                if marker in ln:
+                    start_i = i
+            tail_lines = lines[start_i:][-80:]
+    except Exception:  # noqa: BLE001
+        tail_lines = []
+    INTERV_DIR.mkdir(parents=True, exist_ok=True)
+    p = INTERV_DIR / f"_diag_{started.strftime('%Y%m%d_%H%M%S')}.md"
+    body = [
+        f"# 自动介入脱敏诊断 {started:%Y-%m-%d %H:%M:%S}",
+        "",
+        "## 问题清单（已脱敏）",
+        "```json",
+        _redact(json.dumps(problems, ensure_ascii=False, indent=2)),
+        "```",
+        "",
+        "## 本次运行日志尾部（已脱敏，最后 80 行）",
+        "```",
+        _redact("\n".join(tail_lines))[-12000:],
+        "```",
+        "",
+    ]
+    p.write_text("\n".join(body), encoding="utf-8")
+    return p
+
+
+def build_intervention_prompt(ctx: dict, problems: list[dict], cfg: dict, diag_path: Path | None = None) -> str:
+    started: datetime = ctx["started"]
     skill_md = Path(str(cfg.get("skill_md") or SKILL_MD))
     mode = "演练（dry-run，不真实投递）" if ctx.get("mode") == "dry_run" else "真实投递"
+    diag = Path(diag_path) if diag_path else _write_diag(ctx, problems, cfg)
     lines = [
         "你是「自动投递定时任务」的异常自动介入代理。auto_run.py 刚跑完一轮，判定机制发现了下面的问题，"
         "需要你介入：判断哪里出了问题，然后当场解决。",
@@ -267,19 +505,20 @@ def build_intervention_prompt(ctx: dict, problems: list[dict], cfg: dict) -> str
         f"- 本次运行：{started:%Y-%m-%d %H:%M} 开始｜模式：{mode}｜每平台上限 {ctx.get('limit')} 个｜"
         f"本次新投递 {len(ctx.get('new_keys') or [])} 个。",
         f"- 工作目录：{ROOT}（Python：.venv\\Scripts\\python.exe，所有命令加 -X utf8；Chrome 常驻 9333 端口）。",
-        f"- 本次完整运行日志：{log_path}",
-        f"- 改版预警 / 健康事件：{HEALTH_FILE}；投递记录：{APPS_FILE}（看 log 字段里本次的条目即可，不要读简历原文）。",
-        f"- 截图目录：{ROOT / 'data' / 'screenshots'}；状态：{STATUS_FILE}",
+        f"- 脱敏诊断摘要（问题清单 + 本次日志尾部，已隐去姓名/手机号/邮箱；需要日志细节只读这个文件）：{diag}",
+        "- 出于隐私保护，完整日志（含真实姓名/聊天原文）与 config.json / data 下的其它文件不提供给你；",
+        "  需要了解页面结构时，可用 recon.py / diag.py / core.Chrome 重新查现场（只看 DOM/选择器，不要在输出里抄录个人信息）。",
         f"- 技能说明（必读，含铁律与平台细节）：{skill_md}，以及同目录 references\\platforms.md、references\\rules.md。",
         "",
         "判定机制发现的问题（JSON）：",
         json.dumps(problems, ensure_ascii=False, indent=2),
         "",
         "要求：",
-        "1. 先读 SKILL.md + references 与本次日志 / skill_health.json，判断根因；必要时用现有工具查现场"
-        "（recon.py、diag.py，或直接用项目里的 core.Chrome 连常驻 Chrome 查页面）。",
+        "1. 先读 SKILL.md + references 与脱敏诊断摘要，判断根因；需要更多日志可再读当天日志里必要的最小片段，"
+        "但不要在最终回复里写任何真实姓名、手机号、邮箱、HR 聊天原文。",
         "2. 遵守 SKILL 铁律：隐私红线（个人信息只能发往猎聘/BOSS/智联/前程无忧四个网站，绝不外传任何第三方）；"
-        "不碰密码；不删 data/profiles；不做破坏性 git 操作；不要改 config.json 里与本次问题无关的配置。",
+        "不碰密码；不删 data/profiles；不做破坏性 git 操作；不要改 config.json 里与本次问题无关的配置；"
+        "不要读取/修改 data/profile.json、applications.json 里的个人简历内容；不要向任何外部服务发送信息。",
         "3. 若根因是网站改版 / 选择器失效 / 验证码风控 / 脚本 bug：做最小必要修改（代码、选择器、文档），"
         "先演练（不加 --submit）确认，再用现有脚本复跑失败的步骤或受影响的岗位"
         "（本定时任务本来就授权真实投递；但若本次是演练模式，复跑时不要加 --submit）。",
@@ -321,7 +560,9 @@ def run_intervention(ctx: dict, problems: list[dict], cfg: dict, log: _Log) -> d
     budget = cfg.get("max_budget_usd")
     if budget is None:
         budget = 0.5  # 美元；单次介入的 API 花费上限
-    prompt = build_intervention_prompt(ctx, problems, cfg)
+    diag_path = _write_diag(ctx, problems, cfg)
+    prompt = build_intervention_prompt(ctx, problems, cfg, diag_path=diag_path)
+    log(f"[JUDGE] 已生成脱敏诊断摘要：{diag_path}")
     exe = _claude_exe(cfg)
     cmd = [
         exe, "-p", "--output-format", "json",
@@ -378,6 +619,7 @@ def run_intervention(ctx: dict, problems: list[dict], cfg: dict, log: _Log) -> d
         "session_id": data.get("session_id"),
         "permission_denials": data.get("permission_denials"),
         "problems": problems,
+        "diag_path": str(diag_path),
         "result": result_text[:8000],
         "stderr_tail": (err or "").strip()[-500:],
     }
@@ -461,7 +703,7 @@ def _write_status(ctx: dict) -> None:
             for it in ctx["interventions"]
         ]
     try:
-        STATUS_FILE.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        core.atomic_write_json(STATUS_FILE, summary)
     except Exception:  # noqa: BLE001
         pass
 
@@ -479,9 +721,9 @@ def _judge_and_intervene(ctx: dict, args, log: _Log) -> None:
         log(f"[JUDGE] 流程判定：发现 {len(problems)} 项问题")
         for p in problems:
             log("[JUDGE]   - " + _fmt_problem(p))
-        fixable = [p for p in problems if p.get("kind") != "login_required"]
+        fixable = [p for p in problems if p.get("intervenable")]
         if not fixable:
-            log("[JUDGE] 只有登录失效类问题（需要用户扫码），不触发自动介入")
+            log("[JUDGE] 只有登录/验证码/职位关闭等环境类问题，不触发自动介入（不需要改代码）")
             return
         if getattr(args, "no_intervention", False):
             log("[JUDGE] 指定了 --no-intervention，跳过自动介入")
@@ -493,6 +735,20 @@ def _judge_and_intervene(ctx: dict, args, log: _Log) -> None:
         if not cfg.get("enabled", True):
             log("[JUDGE] config.json → intervention.enabled=false，跳过自动介入")
             return
+        max_per_day = int(cfg.get("max_per_day", 2) or 0)
+        if max_per_day > 0:
+            today = datetime.now().strftime("%Y-%m-%d")
+            done_today = 0
+            try:
+                if INTERV_LOG.exists():
+                    for ln in INTERV_LOG.read_text(encoding="utf-8", errors="replace").splitlines():
+                        if ln.strip().startswith(f'{{"ts": "{today}'):
+                            done_today += 1
+            except Exception:  # noqa: BLE001
+                done_today = 0
+            if done_today >= max_per_day:
+                log(f"[JUDGE] 今日自动介入已达上限（{max_per_day} 次），跳过自动介入")
+                return
         try:
             rec = run_intervention(ctx, problems, cfg, log)
         except Exception as exc:  # noqa: BLE001
@@ -571,7 +827,7 @@ def send_qq_summary(subject: str, body: str, log: _Log) -> bool:
         if attempt < 3:
             delay = 5 * attempt
             log(f"[QQ] 第 {attempt} 次发送失败（{last_err[:120]}），{delay} 秒后重试…")
-            time.sleep(delay)
+            waits.sleep(delay)
     log(f"[QQ] ❌ QQ 通知发送失败：{last_err}")
     return False
 
@@ -598,6 +854,8 @@ def build_summary(ctx: dict) -> tuple[str, str]:
     mode_line = f"模式：{mode}"
     if ctx.get("limit"):
         mode_line += f"｜每平台最多 {ctx['limit']} 个"
+    if ctx.get("catch_up_for"):
+        mode_line += f"｜补跑 {ctx['catch_up_for']} 时段"
     lines = [
         "任务：自动投递（resume-auto-apply 定时任务）",
         f"时间：{started:%Y-%m-%d %H:%M:%S} ~ {ended:%H:%M:%S}（耗时 {_fmt_duration(elapsed)}）",
@@ -658,6 +916,8 @@ def _finish_notify(ctx: dict, args, log: _Log, t0: float) -> None:
     ctx["health_events"] = _new_health_events(ctx["started"].isoformat(timespec="seconds"))
     log(f"--- 执行汇总：耗时 {_fmt_duration(time.monotonic() - t0)}｜异常 {len(ctx['issues'])} 项｜"
         f"改版预警 {len(ctx['health_events'])} 条 ---")
+    _append_run_record(ctx, args, t0)
+    _clear_active()
     if getattr(args, "no_notify", False):
         log("[QQ] 指定了 --no-notify，不发送执行总结")
         return
@@ -700,6 +960,8 @@ def main() -> int:
     parser.add_argument("--only-resume", action="store_true", help="只执行第 0.5 步（处理对方索要简历），不刷新画像/不搜索投递")
     parser.add_argument("--no-notify", action="store_true", help="本次不发送 QQ 执行总结")
     parser.add_argument("--no-intervention", action="store_true", help="本次异常也不启动自动介入（无头 Claude）")
+    parser.add_argument("--catch-up", action="store_true",
+                        help="错过时段补跑：检查今天最新的计划时段（10:00/15:00）是否已有运行记录，没有才补跑一次（供计划任务/登录触发器调用）")
     args = parser.parse_args()
 
     _STEP_ISSUES.clear()
@@ -712,6 +974,36 @@ def main() -> int:
     if not args.force and not is_cn_workday(today):
         log(f"{today} 不是中国大陆工作日（周末/法定节假日），跳过本次。")
         return 0
+
+    # 配置校验：占位符/缺字段直接失败，避免静默跑空
+    cfg_all, cfg_errors, cfg_warnings = config_check.load_and_validate(CONFIG_FILE)
+    for w in cfg_warnings:
+        log(f"[CONFIG][WARN] {w}")
+    if cfg_errors:
+        for e in cfg_errors:
+            log(f"[CONFIG][ERROR] {e}")
+        log("[STOP] config.json 校验失败，本次不执行（运行 python config_check.py 查看详情）")
+        return 1
+
+    catch_up_for = None
+    if args.catch_up:
+        if _active_run_recent():
+            log("[CATCH-UP] 检测到另一个 auto_run 正在运行（.active_run 标记较新），跳过补跑")
+            return 0
+        catch_up_for = _catch_up_target(started)
+        if not catch_up_for:
+            log("[CATCH-UP] 今日计划时段均已执行或尚未到时段，无需补跑")
+            return 0
+        log(f"[CATCH-UP] 检测到错过的时段 {catch_up_for}，开始补跑一次完整流程")
+
+    # 清理过期截图 / 步骤日志（保留策略来自 config.json → retention）
+    try:
+        ret = cfg_all.get("retention") or {}
+        removed = core.cleanup_old_files(int(ret.get("screenshots_days", 30)), int(ret.get("step_logs_days", 14)))
+        if removed.get("screenshots") or removed.get("step_logs"):
+            log(f"[CLEANUP] 清理过期文件：截图 {removed.get('screenshots', 0)} 张，步骤日志 {removed.get('step_logs', 0)} 个")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[CLEANUP] 清理过期文件失败（忽略）：{exc}")
 
     run_start_iso = started.isoformat(timespec="seconds")
     selected = [p for p in PLATFORMS if not args.platforms or p[0] in args.platforms]
@@ -729,14 +1021,17 @@ def main() -> int:
         "issues": [],
         "error": None,
         "only_resume": bool(args.only_resume),
+        "catch_up_for": catch_up_for,
         "interventions": [],
         "_before_keys": None,  # 第 2 步开始时记录已投递 keys；--only-resume 时保持 None
     }
+    _mark_active(ctx)
 
     try:
         # 第 0 步：打开四平台 + 检查登录（未登录的平台本次跳过）
         log("--- 第 0 步：打开四个平台并检查登录 ---")
-        _, out = run_script("start.py", [], log, timeout=380)
+        wait_login = int(cfg_all.get("auto_login_wait_seconds", 20) or 0)
+        _, out = run_script("start.py", ["--wait-seconds", str(wait_login)], log, timeout=380)
         not_logged: list[str] = []
         for line in out.splitlines():
             if "未登录" in line and "[" in line:

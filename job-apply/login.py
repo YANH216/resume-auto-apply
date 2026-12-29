@@ -13,6 +13,7 @@ import sys
 import time
 
 import core
+import waits
 from platforms import PLATFORMS
 
 MAX_WAIT_SECONDS = 15 * 60
@@ -55,7 +56,7 @@ def main() -> int:
             if is_logged_in(c, info):
                 print(f"[{info['name']}] 检测到登录成功，登录态保存在: {core.PROFILE_DIR / key}")
                 return 0
-            time.sleep(2)
+            waits.sleep(2)
 
         print("等待登录超时。")
         return 1

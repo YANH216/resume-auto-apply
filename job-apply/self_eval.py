@@ -215,7 +215,7 @@ def calibrate(all_jobs: list[dict], outcomes: dict) -> dict:
         "mature_days": MATURE_DAYS,
     }
     EVAL_DIR.mkdir(parents=True, exist_ok=True)
-    WEIGHTS_FILE.write_text(json.dumps(weights, ensure_ascii=False, indent=2), encoding="utf-8")
+    core.atomic_write_json(WEIGHTS_FILE, weights)
     return weights
 
 
@@ -355,7 +355,7 @@ def main() -> int:
         "job_ids": [j["job_id"] for j in jobs],
     })
     history["runs"] = runs[-100:]
-    HISTORY_FILE.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
+    core.atomic_write_json(HISTORY_FILE, history)
 
     learning = _load_json(LEARNING_FILE, {})
     learning.update({
@@ -366,7 +366,7 @@ def main() -> int:
         "calibration": {"scale": scale, "n_labeled": weights.get("n_labeled", 0),
                         "outcome_counts": weights.get("outcome_counts", {})},
     })
-    LEARNING_FILE.write_text(json.dumps(learning, ensure_ascii=False, indent=2), encoding="utf-8")
+    core.atomic_write_json(LEARNING_FILE, learning)
 
     print(f"[self_eval] 评估 {count} 个投递｜平均简历匹配 {avg_match}/100｜平均邀约概率估算 {avg_prob}%（校准系数 ×{scale}，成熟样本 {weights.get('n_labeled', 0)} 个）")
     for j in sorted(jobs, key=lambda x: -x["interview_prob_pct"]):

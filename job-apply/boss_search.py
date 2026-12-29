@@ -21,6 +21,7 @@ from collections import Counter
 from datetime import datetime
 
 import core
+import waits
 import rules
 
 CONFIG_FILE = core.ROOT / "config.json"
@@ -79,7 +80,7 @@ def fetch_page(url: str) -> list[dict]:
                 c.close()
         except Exception as exc:  # noqa: BLE001
             print(f"[WARN] 第 {attempt} 次抓取失败: {exc}")
-            time.sleep(2)
+            waits.sleep(2)
     return []
 
 
@@ -141,7 +142,7 @@ def main() -> int:
                 for card in got:
                     card["keyword"] = kw
                 cards.extend(got)
-                time.sleep(random.uniform(1.5, 3.0))
+                waits.wait_search()
 
     best: dict[str, dict] = {}
     for card in cards:
@@ -177,7 +178,7 @@ def main() -> int:
         "total": len(jobs),
         "jobs": jobs,
     }
-    JOBS_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    core.atomic_write_json(JOBS_FILE, payload)
     write_markdown(jobs)
 
     n_ok = sum(1 for j in jobs if j["verdict"] == "ok")

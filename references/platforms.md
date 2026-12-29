@@ -1,6 +1,6 @@
 # 四平台接入细节 & 改版自查（references/platforms.md）
 
-所有平台共用一个**常驻 Chrome 窗口**（`--remote-debugging-port=9333`，资料目录 `E:\workspace\job-apply\profiles\liepin`），
+所有平台共用一个**常驻 Chrome 窗口**（`--remote-debugging-port=9333`，资料目录 `<你的 job-apply 目录>\profiles\liepin`），
 `core.Chrome(platform)` 按域名找标签页、`close()` 只断开不关窗口。原生 CDP（不发 Runtime.enable），避免被猎聘等检测成 `about:blank`。
 
 ## 平台速查
@@ -11,6 +11,7 @@
 - 城市码：填 `config.json → cities`（搜索页 URL 的 `city` / `dq` 参数；全国 410）
 - 投递：`.btn-main`（聊一聊）→ 对话窗 `textarea.im-ui-textarea` 发 AI 说明（`Input.insertText`+发送）→ `.chatwin-action .action-resume`（发简历）→ 弹窗「立即投递」→ 核对 `https://c.liepin.com/job/record/apply`
 - 细节：「聊一聊」会自动发默认打招呼语；`btn-main` 文字变「继续聊」= 已沟通过（跳过）；「发简历」后点「立即投递」才真正投递
+- 详情页「其他信息」段（语言要求 / 行业要求）：`apply.py → DETAIL_JS` 抽成 `extra_info` 交给规则（如「行业要求：专业技术服务」计入弱外包信号）；招聘顾问行抽成 `recruiter_text`
 
 ### BOSS直聘（boss）
 - 搜索：`https://www.zhipin.com/web/geek/jobs?query=<kw>&city=<code>`，卡片 `li.job-card-box`（`a.job-name`、`.boss-name`、`.company-location`、`.tag-list li`）
@@ -25,11 +26,13 @@
 - 详情数据：`__INITIAL_STATE__.jobDetail.detailedPosition`（salary/city/exp/edu/description/updateText/staff.hrOnlineState/hasAppliedPosition/positionBehaviorState.deliveryState）
 - 投递：`button.a-button`「立即投递」→ job-apply 弹窗（`.a-job-apply-workflow`：`a-job-apply-resume-selection-panel__deliver`「立即申请」/ 推荐码跳过 / 确定投递）→ 成功提示「已向对方发送简历和打招呼语」→ IM 会话页 `i.zhaopin.com/im?sessionId=…`（`textarea.im-sender__input` + `button.im-sender__send-btn`）发 AI 说明 → 核对按钮变「已投递」
 - 两个坑（已修）：① 新手引导遮罩 `im-message-entry-guide__mask` 会盖住「立即投递」→ 点击前 `el.remove()`；② 窗口窄时按钮可能出视口 → 点击前 `scrollIntoView({block:'center', inline:'center'})`
+- 卡片级预筛：搜索阶段 `card_level=True` 现在用卡片上的 `salary_text` / `posted_text` / `active_text` 先筛（薪资下限/上限保护/13 薪/僵尸岗）；`to_job` 标 `card_salary_known=True`；列表里被筛掉的不再打开详情页；详情页仍做完整复核（`extra_info` 也从详情文本抽取）
 
 ### 前程无忧（job51）
 - 搜索：`https://we.51job.com/pc/search?keyword=<kw>&jobArea=<code>&sortType=1`（最新优先）；卡片 `.joblist-item`
 - 城市码（jobArea）：填 `config.json → job51_cities`（搜索页 URL 的 `jobArea` 参数）；详情：`https://jobs.51job.com/all/<jobId>.html`
 - 详情字段：薪资 `.jTitle strong`（如 `1.5-2.5万·13薪`）、JD `.bmsg.job_msg`、`.apply-btn-new`（立即投递/已投递 disabled）、`.hr-card`（招聘官/活跃；页脚“猎头招聘”勿误判）、issueDate
+- 卡片级预筛：`job51_search.py` 用卡片 `salary_text`（规整后）+ `posted_text` 在搜索阶段先判薪资/13 薪/僵尸岗（`card_salary_known=True`，缺 13 薪直接排除），大幅减少详情页打开次数 → 降低触发阿里云滑块的概率
 - 投递：`.apply-btn-new` → `.apply-component-resume-dialog`「请选择需要投递的简历」→「立即申请」→ 核对；「我的申请」页 `i.51job.com/userset/my_apply.php` 去重
 - 无文字聊天（只有微信扫码沟通）→ AI 说明发不了
 - 风控：连续打开详情页约 6~11 个后会弹滑块「访问验证」（2026-12-28 起是阿里云验证码 2.0：`#WAF_NC_WRAPPER`（弹窗在详情页上）或整页「访问验证 / 别离开…请按住滑块，拖动到最右边」；把手 `#aliyunCaptcha-sliding-slider`（`.aliyunCaptcha-sliding-slider`，40×40，初始 x=轨道左+10），轨道 `#aliyunCaptcha-sliding-text-box`（整页版宽 360、详情页弹窗版宽 320），拖到最右端）。`job51_apply.py → drag_slider()` 已加这些选择器（旧 nc 选择器保留兜底）。被拦截后约 20~30 分钟会自动解除（页面又能正常打开），不用一直等
@@ -42,7 +45,7 @@
 
 1. **先看现场**：
    ```powershell
-   cd E:\workspace\job-apply
+   cd <你的 job-apply 目录>
    & .venv\Scripts\python.exe -X utf8 recon.py <platform> <url>   # 导出截图/HTML/候选按钮到 data/recon/
    & .venv\Scripts\python.exe -X utf8 diag.py <platform>          # 打开首页截图看是否正常
    ```

@@ -5,7 +5,7 @@ description: 自动投简历（猎聘 / BOSS直聘 / 智联招聘 / 前程无忧
 
 # 简历自动投递（resume-auto-apply）
 
-工作目录：`E:\workspace\job-apply`（Python：`.venv\Scripts\python.exe`，所有命令加 `-X utf8`，在该目录下执行）。
+工作目录：`<你的 job-apply 目录>`（Python：`.venv\Scripts\python.exe`，所有命令加 `-X utf8`，在该目录下执行）。
 完整说明见项目 `README.md`。
 
 ## 铁律（必须遵守）
@@ -35,31 +35,41 @@ description: 自动投简历（猎聘 / BOSS直聘 / 智联招聘 / 前程无忧
 
 - **主代理负责**：第 0 步 `start.py`（登录确认 + 四平台窗口 2×2 平铺）、第 1 步 `profile.py --refresh`、把 4 个子代理的演练结果汇总给用户确认、用户确认后通知子代理真实投递、第 6 步 `sync_outcomes.py` + `self_eval.py`、最终汇报。
 - **每个子代理的 prompt 必须交代清楚**（子代理只有这一段上下文）：
-  - 工作目录 `E:\workspace\job-apply`，命令用 `.venv\Scripts\python.exe -X utf8 <脚本>`；
+  - 工作目录 `<你的 job-apply 目录>`，命令用 `.venv\Scripts\python.exe -X utf8 <脚本>`；
   - 只操作自己平台的 Chrome 标签页（四平台共用同一个常驻 Chrome 进程的登录态，各平台在各自独立窗口里，严禁碰其他平台的窗口/标签页）；
   - 阶段 A（演练，**不准带 `--submit`**）：`send_resumes.py --platform <key>`（仅演练，只报告）→ `<平台>_search.py` → `<平台>_apply.py --limit 3`；回报 `dry_run_ready` 清单（标题/公司/薪资/地点/简历命中/url）与被筛掉的主要原因；
   - 阶段 B（真实投递，**只有主代理转达用户确认后才做**）：`<平台>_apply.py --limit N --submit`（可带 `--job <id>`）；`send_resumes.py --platform <key> --submit` 可在阶段 A 一开始就执行（简历索要属已授权自动发送）；
   - 遇验证码 / 登录失效 / `[SKILL_UPDATE_NEEDED]` / `error_*` / `blocked_*`：立刻停下，原样回报，不硬闯、不换平台操作；
   - 回报要简洁：只给结果（岗位表 + 异常），不要贴大段日志。
 - 定时任务 `auto_run.py` 没有 Claude 子代理，由脚本执行同样的链路：第 0.5 步 `send_resumes.py --platform <key>`（每平台一个独立子进程，四平台依次）→ 画像 → **第 2 步 四平台并行**（`ThreadPoolExecutor`，每平台一个线程/子进程跑 搜索 → 投递，各用自己平台的窗口/标签页，单平台节奏不变；并行安全靠 `core.file_lock` + `save_applications` 合并保存 + `_Log` 线程锁）→ 复盘 → **第 4 步 异常判定 & 自动介入**。整轮约 10~12 分钟（原 27~28 分钟）。
-- **异常判定 & 自动介入（auto_run.py 第 4 步，已授权）**：每轮结束 `judge_problems` 汇总本次问题——子进程非零退出/超时/异常、`send_resumes` 的「处理异常」、`skill_health` 改版预警（`投递流程异常（blocked_by_captcha / error_*）`、搜索页解析不到岗位卡片、在线简历读不到、会话列表打不开…）、未捕获异常；只有登录失效（需用户扫码）不触发。判定有问题 → `run_intervention` 无头启动 `claude -p`（工作目录 `E:\workspace\job-apply`，`--permission-mode acceptEdits`，`--allowedTools Read,Edit,Write,Glob,Grep,Bash`，限时 900s，预算上限 $0.5（美元），环境变量 `JOBAPPLY_INTERVENTION_ACTIVE=1` 防递归），把问题清单（JSON）+ 日志路径 + 必读本 SKILL.md/references 交给它：读日志判根因 → 最小改动修脚本/选择器 → 先演练确认 → 复跑失败步骤/受影响岗位（真实投递复跑属定时任务授权；演练模式复跑不加 `--submit`）；最终回复格式 `结论 / 根因 / 处理 / 验证`。**全部写日志**：当天 `data/auto_runs/YYYY-MM-DD.log` 的 `[JUDGE] …` 行、`data/auto_runs/interventions.jsonl`（结构化一条/次：problems/status/耗时/turns/cost/session_id/result）、`data/auto_runs/interventions/<时间>_<status>.md`（报告：问题清单 + Claude 结论）；QQ 总结加「🤖 自动介入」行。`--no-intervention` 可单次关闭；`config.json → intervention`（enabled/timeout_seconds/max_budget_usd/permission_mode/allowed_tools/claude_cmd）可调。
-- **QQ 通知（已绑定）**：定时任务结束（成功 / 有步骤异常 / 异常中断，含 `--only-resume`）后，`auto_run.py` 会调用 `E:\workspace\qq-notify\notify.py`（QQ 官方机器人；开关和脚本路径在 `E:\workspace\job-apply\config.json → notify.qq`）把本次执行总结私聊发给用户：时间/耗时、登录情况、第 0.5 步对方消息处理、新投递数与岗位明细、自我评价、改版预警、异常步骤。**只发统计与岗位信息，不发简历原文、联系方式等个人信息**；`--no-notify` 可关闭单次通知；非工作日跳过不发。手动执行 SKILL（Claude 流程）不经过 `auto_run.py`，结果直接在对话里汇报给用户。
+- **异常判定 & 自动介入（auto_run.py 第 4 步，已授权）**：每轮结束 `judge_problems` 汇总本次问题并标注 `intervenable`——子进程非零退出/超时/异常、`send_resumes` 的「处理异常」、`skill_health` 中**脚本/选择器/解析类**预警（搜索页解析不到岗位卡片、在线简历读不到、会话列表打不开、`投递流程异常（error_*）` 等）、未捕获异常 → 可介入；**验证码/滑块/职位关闭/未登录**等环境类 → 只记录不介入。判定有可介入问题 → `run_intervention` 先写脱敏诊断摘要 `data/auto_runs/interventions/_diag_<时间>.md`（姓名/手机号/邮箱脱敏），再无头启动 `claude -p`（工作目录 `<你的 job-apply 目录>`，`--permission-mode acceptEdits`，`--allowedTools Read,Edit,Write,Glob,Grep,Bash`，限时 900s，预算上限 $0.5（美元），`intervention.max_per_day` 默认 2 次/日，环境变量 `JOBAPPLY_INTERVENTION_ACTIVE=1` 防递归），把问题清单 + 脱敏摘要 + 必读本 SKILL.md/references 交给它：判根因 → 最小改动修脚本/选择器 → 先演练确认 → 复跑失败步骤/受影响岗位（真实投递复跑属定时任务授权；演练模式复跑不加 `--submit`）；最终回复格式 `结论 / 根因 / 处理 / 验证`。**全部写日志**：当天 `data/auto_runs/YYYY-MM-DD.log` 的 `[JUDGE] …` 行、`data/auto_runs/interventions.jsonl`（结构化一条/次）、`data/auto_runs/interventions/<时间>_<status>.md`；QQ 总结加「🤖 自动介入」行。`--no-intervention` 可单次关闭。
+- **效率/稳定性机制（2026-12-29 加）**：
+  - **卡片级预筛 + 已淘汰岗位缓存**：`rules.evaluate(card_level=True)` 用卡片已有的薪资/发布时间先筛（智联/51job 卡片带完整薪资文案，`card_salary_known=True` 缺 13 薪直接排除；`salary_upper_ratio` 默认 1.5 上限保护）；`job_cache.py`（`data/rejected_jobs.json`）把详情淘汰的岗位按「平台:job_id+卡片指纹」缓存 `rules.rejected_cache_days`（默认 7 天）→ 不再重复打开详情页（日志 `[跳过缓存]`）。
+  - **每日上限跨运行生效**：四个 `*_apply.py` 统计 `applications.json` 当天该平台 submitted 数，超过 `apply.daily_limit` 停止；`--ignore-daily-cap` 可忽略。
+  - **等待统一 `waits.py`**：`config.json → waits`（scale/max_single/search_min/search_max/resume_between/cond_timeout/cond_interval）；搜索/投递间隔、条件等待（如 BOSS 发简历弹窗）都走它。
+  - **CDP 断线重连**：`core.Chrome.cmd` 网络类异常自动重连重试一次（`Input.*` 不重试）；Chrome 路径自动探测 `CHROME_EXE`/常见路径/PATH。
+  - **错过时段补跑**：`auto_run.py --catch-up` 检查当天最新时段（10:00/15:00）是否已有 `data/auto_runs/runs.jsonl` 记录，没有才补跑一次；`register_task.py` 会注册 `JobApplyAutoCatchUp`（10:15 起每小时 + 登录触发）；`auto_run` 用 `.active_run` 防并发；`start.py --wait-seconds` 默认 300，定时任务传 `auto_login_wait_seconds`（默认 20）。
+  - **发送失败退避**：`send_resumes.py` 的 `attempts`：失败最多 `apply.send_retries.max_attempts`（默认 3）次、间隔 `backoff_minutes`（默认 120）→ `skipped_retry_backoff`。
+  - **可观测/原子写/瘦身**：子进程失败完整输出写 `data/auto_runs/steps/`；状态文件 `core.atomic_write_json`；`applications.json` 日志去掉 `detail_head` 大字段、最多 1200 条；`retention` 自动清理 30 天前截图 / 14 天前步骤日志。
+  - **配置校验 / 发布脱敏 / 单测**：`python config_check.py`（`auto_run.py` 启动也会校验）；`python publish_repo.py --check-only|--commit --push`；`python -m unittest discover -s tests`（规则/正则/时间解析/退避/缓存/并发保存/每日上限/介入判定/配置校验）。
+- **QQ 通知（已绑定）**：定时任务结束（成功 / 有步骤异常 / 异常中断，含 `--only-resume`）后，`auto_run.py` 会调用 `<你的 qq-notify 目录>\notify.py`（QQ 官方机器人；开关和脚本路径在 `<你的 job-apply 目录>\config.json → notify.qq`）把本次执行总结私聊发给用户：时间/耗时、登录情况、第 0.5 步对方消息处理、新投递数与岗位明细、自我评价、改版预警、异常步骤。**只发统计与岗位信息，不发简历原文、联系方式等个人信息**；`--no-notify` 可关闭单次通知；非工作日跳过不发。手动执行 SKILL（Claude 流程）不经过 `auto_run.py`，结果直接在对话里汇报给用户。
 
 ## 标准流程
 
 ```powershell
-cd E:\workspace\job-apply
+cd <你的 job-apply 目录>
 $py = ".venv\Scripts\python.exe"
 ```
 
 ### 第 0 步：打开四个平台并确认登录（每次都先做）
 
 ```powershell
+& $py -X utf8 config_check.py   # 先校验 config（占位符/缺字段/类型错误会直接报错）
 & $py -X utf8 start.py
 ```
 
 - 会把四个平台都打开并逐个检查登录态；随后把**四个平台界面分别展开为独立 Chrome 窗口并在屏幕上 2×2 平铺**（左上猎聘 / 右上 BOSS直聘 / 左下智联招聘 / 右下前程无忧，同一 Chrome 进程、共享登录态，方便展示）。
-- **未登录的平台会自动切到登录页并置前**，脚本轮询等待最多 5 分钟让用户扫码。
+- **未登录的平台会自动切到登录页并置前**，脚本轮询等待（默认最多 300 秒，`--wait-seconds N` 可调；`auto_run` 定时任务传 `auto_login_wait_seconds`，默认 20 秒，避免无人值守白等）。
 - 输出 `[OK] 四个平台均已登录` 后，直接进入下一步；若超时，请用户在 Chrome 里扫码后再运行一次。
 
 ### 第 0.5 步：处理上一轮投递后对方的留言（每次开始时都做）
@@ -80,6 +90,8 @@ $py = ".venv\Scripts\python.exe"
   - 智联招聘：IM 会话页 `textarea.im-sender__input`；文字索要 → 输入框上方「发简历」→ 选择简历弹窗「发送」；索要卡片 →「同意 / 发附件」→（如有）「确定」；**同意成功后卡片变为「已同意」**（`.im-msg-11__processed--agree`，不一定会新增消息气泡）→ 以此 + 页面提示「发送简历成功」作为发送成功依据；**弹窗提示「该职位已下线或删除」→ 无法发送，记 `skipped_job_closed`（以后不再重试）**
   - 前程无忧：网页端没有文字聊天入口，跳过
 - **去重**：`data/resume_requests.json` 的 `handled`（简历已发，或 `skipped_job_closed`=职位已下线无法发）/ `replied`（自动回复已发），键=`<平台>:conv:<会话标识>`（BOSS `公司|HR名`、猎聘 `toImid`、智联 `sessionId`）——每个会话简历只发一次、自动回复只回一次。
+- **失败退避**：发送失败记 `attempts`（最多 `apply.send_retries.max_attempts` 默认 3 次，间隔 `backoff_minutes` 默认 120 分钟）；退避中输出 `skipped_retry_backoff` 不再真发；成功清除。
+- **索要简历判定**：`is_resume_request` 已修正「不符合岗位要求…将您的简历录入企业人才库」这类婉拒消息的误判（否定语境：不符合/不合适/暂不考虑/录入人才库/婉拒/岗位关闭等）。
 - **实现坑**：
   - BOSS 会话列表的未读红点（`notice-badge`）是「对方发来的消息未读」→ 必须处理；只有 `.message-status`（[送达]/[已读]）才代表最后一条是我方消息（之前把未读当跳过条件，导致对方的新消息全被漏掉）；
   - BOSS 发简历后会追加 `item-system` 消息（「附件简历请求已发送」→「简历.pdf」→「对方已同意，您的附件简历已发送给对方」）——不算边界，边界只认我方消息；有「求简历」卡片时点「发简历」直接发送（不弹 `.panel-resume`）→ 旧逻辑以为失败，实际已发送；
@@ -179,8 +191,8 @@ $py = ".venv\Scripts\python.exe"
 
 - **个人偏好不入库、不写死在代码里**：城市（城市码）、期望薪资、岗位方向词、简历技能词等属于使用者的简历信息，都在 `config.json`（不入库）与运行时生成的 `data/profile.json`（`profile.py --refresh`：从在线简历 + 期望职位读取）里。
 - 城市码：猎聘 `cities`、BOSS `boss_cities`、智联 `zhaopin_cities`、51job `job51_cities`（在对应平台搜索页 URL 里查）。
-- 薪资：按 `profile.json → expectations` 的城市底线（读不到用 `config.json → rules.expectations`，再不行 `rules.salary_min_k` 兜底）+ **必须标注 `rules.require_months`（默认 13）薪及以上**。
+- 薪资：按 `profile.json → expectations` 的城市底线（读不到用 `config.json → rules.expectations`，再不行 `rules.salary_min_k` 兜底）+ **必须标注 `rules.require_months`（默认 13）薪及以上**；**上限保护** `rules.salary_upper_ratio`（默认 1.5：岗位薪资下限 > 期望上限×倍数 → 排除）。
 - 简历匹配：JD 至少命中 `min_positive`（默认 2）个 `profile.json → resume_terms` 里的技能词（运行时从在线简历提取；无画像时退回 `config.json → resume_fit.resume_positive`）；`resume_mismatch` 只记录不排除。
-- 方向词 / 打分词：`rules.title_include`、`title_exclude`、`ai_terms`、`fe_terms`（都在 config.json）；通用规则（外包/人力公司/招转培/僵尸岗/工厂类排除、活跃度）写在 `rules.py`；接受猎头岗。
+- 方向词 / 打分词：`rules.title_include`、`title_exclude`、`ai_terms`、`fe_terms`（都在 config.json）；弱外包信号阈值 `rules.weak_outsourcing_threshold`（默认 2；词表含专业技术服务/ISV/本地化落地/落地实施等；详情页 `extra_info` 的「行业要求/语言要求」也参与判断）；通用规则（外包/人力公司/招转培/僵尸岗/工厂类排除、活跃度）写在 `rules.py`；接受猎头岗。
 - 排序：候选按岗位新旧（新发布优先；智联/51job 用卡片发布时间）。
 - 关键词 / AI 说明文案 / 简历偏好：`config.json`；细化说明见 `references/rules.md`。

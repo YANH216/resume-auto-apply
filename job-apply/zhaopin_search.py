@@ -33,6 +33,7 @@ from collections import Counter
 from datetime import datetime
 
 import core
+import waits
 import rules
 
 CONFIG_FILE = core.ROOT / "config.json"
@@ -193,7 +194,7 @@ def fetch_page(url: str, pages: int = 1) -> list[dict]:
                 if info.get("len", 0) >= want or not info.get("hasMore"):
                     break
                 c.js("window.scrollTo(0, document.documentElement.scrollHeight)")
-                time.sleep(2.0)
+                waits.sleep(2.0)
             res = c.js(EXTRACT_JS.replace("__WANT__", str(want))) or {}
             items = res.get("items") or []
             if not items:
@@ -203,7 +204,7 @@ def fetch_page(url: str, pages: int = 1) -> list[dict]:
             return items
         except Exception as exc:  # noqa: BLE001
             print(f"[WARN] 第 {attempt} 次抓取失败: {exc}")
-            time.sleep(2)
+            waits.sleep(2)
         finally:
             if c is not None:
                 c.close()
@@ -264,6 +265,7 @@ def to_job(item: dict, keyword: str, city_label: str) -> dict:
         "salary_text": salary_text,
         "salary_raw": salary_raw,
         "salary_real": item.get("salaryReal") or "",
+        "card_salary_known": bool(salary_text),
         "card_text": card_text,
         "jd_text": item.get("jd") or "",
         "company_text": company_text,
@@ -360,7 +362,7 @@ def main() -> int:
                 job = to_job(item, kw, city_label)
                 if job["job_id"]:
                     cards.append(job)
-            time.sleep(random.uniform(1.5, 3.0))
+            waits.wait_search()
 
     # 去重：同一个 job_id 保留 JD 更完整的一条，合并 keywords
     best: dict[str, dict] = {}
@@ -402,7 +404,7 @@ def main() -> int:
         "total": len(jobs),
         "jobs": jobs,
     }
-    JOBS_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    core.atomic_write_json(JOBS_FILE, payload)
     write_markdown(jobs)
 
     n_ok = sum(1 for j in jobs if j["verdict"] == "ok")

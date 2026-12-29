@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 import core
+import waits
 import rules
 
 PROFILE_FILE = core.DATA_DIR / "profile.json"
@@ -70,8 +71,8 @@ def read_platform_resume(key: str, url: str) -> tuple[str, bool]:
             text = c.body_text()
             if len(text) > 1000:
                 break
-            time.sleep(1.5)
-        time.sleep(1.0)
+            waits.sleep(1.5)
+        waits.sleep(1.0)
         text = c.body_text()
         return text, len(text) > 1000
     finally:
@@ -96,7 +97,7 @@ def read_job51_expectations() -> list[dict]:
     try:
         c.wait_for("document.readyState === 'complete'", timeout=40)
         c.wait_for("(document.body && document.body.innerText || '').includes('我的求职意向')", timeout=12)
-        time.sleep(1.0)
+        waits.sleep(1.0)
         text = c.body_text()
         i = text.find("我的求职意向")
         if i < 0:
@@ -122,7 +123,7 @@ def read_zhaopin_expectations() -> list[dict]:
     try:
         c.wait_for("document.readyState === 'complete'", timeout=40)
         c.wait_for("(document.body && document.body.innerText || '').includes('根据求职意向匹配')", timeout=12)
-        time.sleep(1.0)
+        waits.sleep(1.0)
         text = c.body_text()
         i = text.find("根据求职意向匹配")
         if i < 0:
@@ -227,7 +228,7 @@ def main() -> int:
         "expectations": expectations,
         "raw_expectations": exp_items,
     }
-    PROFILE_FILE.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
+    core.atomic_write_json(PROFILE_FILE, profile)
     print(f"[OK] 画像已写入 {PROFILE_FILE}")
     print("     技能词:", "、".join(terms[:20]) + ("…" if len(terms) > 20 else ""))
     print("     期望薪资:", json.dumps([{e['city']: f"{e['salary_min_k']}-{e['salary_max_k']}K"} for e in expectations], ensure_ascii=False))

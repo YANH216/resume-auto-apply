@@ -32,7 +32,9 @@ from collections import Counter
 from datetime import datetime
 
 import core
+import job_cache
 import rules
+import waits
 from zhaopin_search import normalize_salary
 
 JOBS_FILE = core.DATA_DIR / "jobs_zhaopin.json"
@@ -115,6 +117,8 @@ DETAIL_JS = r"""
     comp = text.slice(cStart + 4, cEnd).trim();
   }
   out.company_text = comp.replace(/\n+/g, ' ').slice(0, 600);
+  const exM = text.match(/(?:行业要求|语言要求|其他信息)[\s\S]{0,160}/);
+  out.extra_info = exM ? exM[0].replace(/\n+/g, ' ').trim().slice(0, 250) : '';
 
   // ---- 3) 按钮 / 弹窗 / 猎头标识 ----
   const applyBtn = document.querySelector('.summary-planes__action button, .summary-plane__action button')
@@ -275,6 +279,7 @@ def build_merged(job: dict, detail: dict) -> dict:
         "jd_text": (st.get("description") or detail.get("text_jd") or job.get("jd_text") or "").strip(),
         "company_text": (detail.get("company_text") or job.get("company_text") or "").strip(),
         "recruiter_text": " ".join(x for x in (proxy, (detail.get("publisher_seg") or "")) if x).strip(),
+        "extra_info": detail.get("extra_info", ""),
         "posted_text": posted,
         "active_text": active,
         "is_headhunter": is_headhunter,
@@ -305,7 +310,7 @@ def send_ai_note(c, text: str) -> bool:
         if not focused:
             return False
         c.cmd("Input.insertText", {"text": text})
-        time.sleep(0.9)
+        waits.sleep(0.9)
         pos = c.js(
             """(() => {
                  const btn = document.querySelector('button.im-sender__send-btn');
@@ -319,7 +324,7 @@ def send_ai_note(c, text: str) -> bool:
         if not pos:
             return False
         c.mouse_click(pos["x"], pos["y"])
-        time.sleep(1.8)
+        waits.sleep(1.8)
         return text[:12] in c.body_text()
     except Exception:  # noqa: BLE001
         return False
@@ -355,7 +360,7 @@ def open_chat_and_send(c, msg: str) -> bool:
     c.mouse_click(pos["x"], pos["y"])
     if not c.wait_for(CHAT_TA_READY_JS, timeout=15):
         return False
-    time.sleep(1.5)
+    waits.sleep(1.5)
     return send_ai_note(c, msg)
 
 
@@ -408,7 +413,7 @@ def click_apply_and_confirm(c, res: dict) -> dict:
     if not pos:
         return {"success": False, "errText": "no_apply_button", "steps": []}
     c.mouse_click(pos["x"], pos["y"])
-    time.sleep(1.5)
+    waits.sleep(1.5)
 
     steps: list[str] = []
     clicked = 0
@@ -424,11 +429,11 @@ def click_apply_and_confirm(c, res: dict) -> dict:
             steps.append(tgt.get("desc") or "click")
             c.mouse_click(tgt["x"], tgt["y"])
             clicked += 1
-            time.sleep(1.5)
+            waits.sleep(1.5)
             continue
         if last.get("errText") and not tgt:
             return {"success": False, "errText": last.get("errText", ""), "steps": steps, "modalText": ""}
-        time.sleep(1.0)
+        waits.sleep(1.0)
     return {"success": False, "errText": last.get("errText") or "timeout_waiting_success", "steps": steps,
             "modalText": last.get("modalText", "")}
 
@@ -522,7 +527,7 @@ def process_job(c, job: dict, cfg: dict, submit: bool) -> dict:
     res["note_sent"] = note_ok
 
     # 7) 重新打开详情页核对：按钮变「已投递」/ hasAppliedPosition=true / deliveryState
-    time.sleep(1.5)
+    waits.sleep(1.5)
     try:
         c.goto(job["url"], wait=3.0)
         c.wait_for("document.body && document.body.innerText.length > 300", timeout=15)
@@ -547,11 +552,22 @@ def main() -> int:
     parser.add_argument("--job", action="append", default=None, help="只处理指定 job_id（number），可重复")
     parser.add_argument("--max-attempts", type=int, default=None,
                         help="最多打开多少个详情页（默认 min(limit*15, 60)；被规则筛掉/已投过的不占 limit 名额）")
+    parser.add_argument("--ignore-daily-cap", action="store_true", help="忽略每日投递上限")
     args = parser.parse_args()
 
     cfg = load_config()
     apply_cfg = cfg.get("apply", {})
-    limit = args.limit if args.limit is not None else apply_cfg.get("daily_limit", 15)
+    daily_limit = int(apply_cfg.get("daily_limit", 15))
+    requested = args.limit if args.limit is not None else daily_limit
+    if args.ignore_daily_cap:
+        limit = requested
+    else:
+        limit, used_today, remain = core.effective_limit("zhaopin", requested, daily_limit)
+        print(f"[INFO] 每日上限 {daily_limit}：今日已投 {used_today} 个，今日剩余 {remain} 个；本次最多 {limit} 个")
+        if limit <= 0:
+            print("[STOP] 智联招聘今日投递已达每日上限，跳过本次（--ignore-daily-cap 可忽略）")
+            return 0
+    cache_days = int((cfg.get("rules") or {}).get("rejected_cache_days", 7))
     max_attempts = args.max_attempts if args.max_attempts is not None else min(max(limit * 15, 15), 60)
 
     if not JOBS_FILE.exists():
@@ -606,10 +622,15 @@ def main() -> int:
         for job in cands:
             if processed >= limit or attempted >= max_attempts:
                 break
+            if not args.job:
+                cached = job_cache.is_rejected("zhaopin", job, cache_days)
+                if cached:
+                    print(f"[跳过缓存] {job['job_id']} | {job.get('title')} | {job.get('company')} -> skipped_cached_rejection | {cached[:120]}")
+                    continue
             if cooldown and args.submit:
-                delay = random.uniform(apply_cfg.get("min_delay_seconds", 20), apply_cfg.get("max_delay_seconds", 45))
+                delay = waits.apply_delay()
                 print(f"[INFO] 等待 {delay:.0f} 秒…")
-                time.sleep(delay)
+                waits.sleep_raw(delay)
                 cooldown = False
             attempted += 1
             try:
@@ -623,7 +644,7 @@ def main() -> int:
             if str(res.get("status", "")).startswith(("error_", "blocked")):
                 import skill_health
                 skill_health.note("智联招聘", f"投递流程异常（{res.get('status')}）", res.get("error") or res.get("detail_head") or "")
-            apps["log"].append(res)
+            apps["log"].append(core.slim_log_entry(res))
             tally[res["status"]] += 1
             reasons = res.get("detail_reasons") or []
             extra = ""
@@ -635,6 +656,8 @@ def main() -> int:
                   f"{res.get('salary_text') or job.get('salary_text') or '薪资未标'} -> {res['status']}{extra}")
 
             if res["status"] in no_quota:
+                if not args.job and res["status"] in ("skipped_by_detail_rules", "skipped_by_resume_fit"):
+                    job_cache.mark_rejected("zhaopin", job, res.get("detail_reasons") or res["status"], cache_days)
                 core.save_applications(apps)
                 continue
             processed += 1

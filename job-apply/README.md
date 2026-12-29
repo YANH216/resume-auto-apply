@@ -31,6 +31,11 @@
 | `zhaopin_search.py` / `zhaopin_apply.py` | **智联招聘** 搜索 / 投递 |
 | `job51_search.py` / `job51_apply.py` | **前程无忧** 搜索 / 投递 |
 | `slider_track.py` | 拟人滑块拖动轨迹（给 51job 阿里云滑块「拖动到最右边」用：慢逼近 → 谷底犹豫 → 末端甩鞭 → 收尾/回拉，带 y 漂移/量化/停顿，CDP 按时间调度注入） |
+| `waits.py` | 统一等待/节奏：所有 `sleep` 走这里，`config.json → waits` 可调倍率/上限/搜索与投递间隔，支持条件等待 |
+| `job_cache.py` | 已淘汰岗位缓存（`data/rejected_jobs.json`）：详情规则/简历匹配淘汰的岗位在 TTL（默认 7 天）内不再重复打开详情页；岗位信息变化（指纹不同）自动失效 |
+| `config_check.py` | 配置校验：占位符/缺字段/类型错误启动即报错（`python config_check.py`） |
+| `publish_repo.py` | 同步脱敏副本到 GitHub 仓库并扫描敏感信息，支持 `--check-only` / `--commit --push` |
+| `tests/` | 标准库 unittest 单测：规则/正则/时间解析/重试退避/缓存/并发保存/每日上限/介入判定/配置校验 |
 | `send_resumes.py` | **对方消息自动处理**（索要简历 → 发简历，每岗位只投一次；单纯聊天 → 回复 `config.json → apply.auto_reply` 自动回复语，每岗位只回一次；只检查最近 14 天内沟通的岗位；猎聘/BOSS/智联；每次投递任务开始时（第 0.5 步）运行；`--platform` / `--job` / `--days` / `--submit`） |
 | `recon.py` / `diag.py` | 页面侦察 / 诊断 |
 | `data/` | `jobs_*.json`、`candidates_*.md`、`applications.json`（投递记录）、`screenshots/` |
@@ -39,7 +44,7 @@
 ## 用法
 
 ```powershell
-cd E:\workspace\job-apply
+cd <你的 job-apply 目录>
 $py = ".venv\Scripts\python.exe"
 
 # 登录（首次）：Chrome 窗口里手动扫码
@@ -56,6 +61,11 @@ $py = ".venv\Scripts\python.exe"
 # 默认演练（只检测不发送）；--submit 才真正发送；--platform liepin|boss|zhaopin；--job <id>；--days 14（0=不限）
 & $py -X utf8 send_resumes.py                                   # 演练：只检测
 & $py -X utf8 send_resumes.py --platform boss --submit          # 真实发送（BOSS直聘）
+
+# 配置校验 / 单元测试 / 发布脱敏副本
+& $py -X utf8 config_check.py
+& $py -X utf8 -m unittest discover -s tests
+& $py -X utf8 publish_repo.py --check-only
 
 # 投递（默认演练，不点投递按钮；加 --submit 才真实投递；--limit N；--job <id>）
 & $py -X utf8 apply.py        --limit 3 --submit
@@ -113,11 +123,11 @@ $py = ".venv\Scripts\python.exe"
   - **排序**：候选按岗位新旧排序（新发布优先；智联/前程无忧用卡片发布时间，BOSS 列表无时间暂按相关度）。
   - 投递前需过详情页复核（薪资/13薪/时间/活跃度/JD/简历匹配）；已投递自动去重。
 - `AI 说明`：猎聘/智联/BOSS 会发 `config.json → apply.ai_note` 文案；前程无忧发不了。猎聘的说明发送**校验看消息列表**（`.im-ui-message-item`）而不是整页 innerText；2×2 平铺小窗口下「发送」按钮在视口外时用 JS click（2026-12-28 修复：之前 AI 说明没发出去却记成 note_sent=True）。
-- **QQ 执行总结**：`auto_run.py → _finish_notify → send_qq_summary` 调 `E:\workspace\qq-notify\notify.py`；失败自动重试 3 次（间隔 5s/10s）；qq-notify 取 token 时主地址失败会重试并走备用地址。
+- **QQ 执行总结**：`auto_run.py → _finish_notify → send_qq_summary` 调 `<你的 qq-notify 目录>\notify.py`；失败自动重试 3 次（间隔 5s/10s）；qq-notify 取 token 时主地址失败会重试并走备用地址。
 
 ## SKILL 与自动化
 
-- **SKILL**：`~/.claude/skills/resume-auto-apply\SKILL.md`（含 `references/platforms.md`、`references/rules.md`）。说“自动投简历”即可触发：`start.py` 打开四个平台并引导登录 + 四窗口 2×2 平铺（已登录直接继续）→ 第 0.5 步 `send_resumes.py`（最近 14 天沟通的岗位：索要简历发简历一次 / 单纯聊天回自动回复语一次）→ `profile.py --refresh` 刷新用户画像（**在线简历 + 期望职位**，规则自动随简历变化）→ 四平台搜索/演练/投递（**每个招聘平台一个子代理并行执行**）。若出现 `[SKILL_UPDATE_NEEDED]` 说明平台改版或策略变化，需要按 `references/platforms.md` 更新选择器/流程。
+- **SKILL**：`~\.claude\skills\resume-auto-apply\SKILL.md`（含 `references/platforms.md`、`references/rules.md`）。说“自动投简历”即可触发：`start.py` 打开四个平台并引导登录 + 四窗口 2×2 平铺（已登录直接继续）→ 第 0.5 步 `send_resumes.py`（最近 14 天沟通的岗位：索要简历发简历一次 / 单纯聊天回自动回复语一次）→ `profile.py --refresh` 刷新用户画像（**在线简历 + 期望职位**，规则自动随简历变化）→ 四平台搜索/演练/投递（**每个招聘平台一个子代理并行执行**）。若出现 `[SKILL_UPDATE_NEEDED]` 说明平台改版或策略变化，需要按 `references/platforms.md` 更新选择器/流程。
 - **自动化（Windows 计划任务）**：任务名 `JobApplyAutoTwiceDaily`，每周一~周五 **10:00 与 15:00** 运行 `.venv\Scripts\pythonw.exe -X utf8 auto_run.py`（工作目录本目录；`register_task.py` 注册）。
   - `auto_run.py`：中国工作日判断（`chinese_calendar`，法定节假日/调休；非工作日跳过）→ `start.py` 检查登录并四平台窗口 2×2 平铺（未登录的平台本次跳过并记日志）→ **第 0.5 步 `send_resumes.py --platform <key> --submit`（每平台一个独立子任务：仅最近 14 天沟通的岗位——对方索要简历就发简历（每岗位一次）；对方单纯聊天就回自动回复语（每岗位一次））** → `profile.py --refresh` → **第 2 步 四平台并行** `*_search.py` + `*_apply.py --limit 5 --submit`（每平台一个线程/子进程，各用自己平台的窗口；单平台内节奏不变，总耗时 = 最慢的平台）→ `sync_outcomes.py` → `self_eval.py` → **第 4 步 异常判定 & 自动介入**（见下节）→ **QQ 执行总结通知**（见下节）。
   - **平台子代理**：在 Claude Code 里执行投递任务时（SKILL 标准流程），主代理为 4 个平台各启动一个子代理（Agent 工具，并行）分别负责该平台的 `send_resumes.py --platform <key>` → 搜索 → 演练/投递，主代理只做登录、画像、汇总确认和复盘（详见 SKILL.md 的「平台子代理」）。定时任务没有 Claude 子代理，由 `auto_run.py` 用线程池把四个平台并行跑（每平台一个子进程跑同样的链路，各用自己平台的窗口/标签页）。
@@ -151,7 +161,7 @@ $py = ".venv\Scripts\python.exe"
 ## QQ 执行总结通知（auto_run.py 定时任务）
 
 - 定时任务 `auto_run.py` 每次跑完（成功 / 有步骤异常 / 异常中断，含 `--only-resume`）都会把本次执行总结通过 **QQ 官方机器人**私聊发给用户，不在电脑旁也能知道结果；非工作日跳过时不发。
-- 通道：独立小工具 `E:\workspace\qq-notify\notify.py`（QQ 官方机器人 API；机器人配置在 `E:\workspace\qq-notify\config.json`，其中 `client_secret` 为 Windows DPAPI 密文）。
+- 通道：独立小工具 `<你的 qq-notify 目录>\notify.py`（QQ 官方机器人 API；机器人配置在 `<你的 qq-notify 目录>\config.json`，其中 `client_secret` 为 Windows DPAPI 密文）。
 - 本项目的开关与脚本路径在 `config.json → notify.qq`（已配置好）：
 
   ```json
@@ -161,7 +171,7 @@ $py = ".venv\Scripts\python.exe"
   - `enabled=false` 或缺省 → 不发送；`--no-notify` 可让单次运行不发；`to` 可选（覆盖 qq-notify 里的 openid）。
 - 总结内容：时间与耗时、登录/未登录平台、第 0.5 步对方消息处理、本次新投递数量（按平台）与岗位明细（平台｜岗位｜公司｜薪资）、自我评价（匹配度 / 邀约概率 / 校准系数）、改版预警（`skill_health`）、异常步骤 / 中断错误、自动介入结果（如有，见上节）。**只发统计与岗位信息，不发简历原文、联系方式等个人信息。**
 - 标题示例：`自动投递 12-28 10:00 完成：新投递 5 个`；有异常时 `自动投递 12-28 10:00 完成（有异常）：…`；异常中断时 `自动投递 12-28 10:00 异常中断：…`。
-- 通知失败不影响任务本身（`[QQ] …` 记在 `data/auto_runs/YYYY-MM-DD.log`）；发送结果记录在 `E:\workspace\qq-notify\sent.log`。
+- 通知失败不影响任务本身（`[QQ] …` 记在 `data/auto_runs/YYYY-MM-DD.log`）；发送结果记录在 `<你的 qq-notify 目录>\sent.log`。
 
 ## 自我评价与概率校准（投递复盘 & 持续优化指标）
 
@@ -181,3 +191,18 @@ $py = ".venv\Scripts\python.exe"
 - [x] 四平台投递（演练 + 真实投递）+ 去重 + 记录
 - [x] 2026-12-26 真实投递：猎聘 4、智联 1（WMS/WCS，早于工厂排除规则）、BOSS 2；前程无忧当天无符合条件岗位
 - [ ] 每日定时运行（自动 search + apply + 汇总）
+
+## 2026-12-29 优化记录
+
+- **卡片级预筛（省详情页访问 / 降低 51job 风控）**：`rules.evaluate(..., card_level=True)` 现在会校验卡片上已有的字段——有薪资文案时先判薪资下限、上限保护（`rules.salary_upper_ratio`，默认 1.5：岗位薪资下限 > 期望上限×倍数 → 排除）、薪数（智联/51job 卡片带完整薪资文案，缺 13 薪直接判掉）；有发布时间时判僵尸岗。BOSS 卡片没有薪资/时间 → 仍留到详情页复核。
+- **已淘汰岗位缓存**：`job_cache.py` → `data/rejected_jobs.json`；详情规则/简历匹配淘汰（以及 51job 职位关闭）的岗位按「平台:job_id + 卡片指纹」缓存 7 天（`rules.rejected_cache_days`），TTL 内不再打开详情页；卡片信息变了（指纹不同）自动失效。日志输出 `[跳过缓存]`。
+- **等待/节奏统一**：新增 `waits.py`，全部 `time.sleep` 改为 `waits.sleep`（受 `config.json → waits.scale` 全局倍率与 `max_single` 上限控制）；搜索间隔用 `waits.wait_search()`（`waits.search_min/max`），投递间隔 `waits.apply_delay()`（`apply.min/max_delay_seconds` 或 `waits.apply_min/max`），条件等待 `waits.wait_until()`（BOSS 发简历弹窗等待等）。默认 `scale=1.0` 与原行为一致。
+- **跨运行每日上限**：`core.effective_limit(platform, requested, daily_limit)` 统计 `applications.json` 里当天该平台 `submitted` 数量；四个 `*_apply.py` 启动时计算剩余额度并打印 `每日上限 X：今日已投 Y，今日剩余 Z；本次最多 N`，名额为 0 直接退出；`--ignore-daily-cap` 可显式忽略。
+- **CDP 重连 + Chrome 路径探测**：`core.Chrome.cmd` 遇到 websocket 断开/超时自动重连并重试一次（`Input.*` 不重试，避免重复点击/输入）；`core.find_chrome()` 按 `CHROME_EXE` 环境变量 → 常见安装路径 → PATH 查找 Chrome/Edge。
+- **错过时段补跑**：`auto_run.py --catch-up` 检查当天最新计划时段（10:00 / 15:00）是否已有 `runs.jsonl` 记录，没有才补跑一次；`register_task.py` 同时注册 `JobApplyAutoCatchUp`（每天 10:15 起每小时 + 登录时触发）。`auto_run.py` 每次运行追加 `data/auto_runs/runs.jsonl` 并写 `.active_run` 防并发重复；`start.py --wait-seconds` 默认 300s，`auto_run` 传 `auto_login_wait_seconds`（默认 20s）避免无人值守白等。
+- **发送失败退避**：`send_resumes.py` 记录 `attempts`：发送失败最多尝试 `apply.send_retries.max_attempts`（默认 3）次，两次之间至少间隔 `backoff_minutes`（默认 120 分钟），退避中输出 `skipped_retry_backoff`；成功后清除 attempts。
+- **索要简历正则修正**：不再把「不符合岗位要求…将您的简历录入企业人才库」误判为索要简历；新增婉拒/人才库/岗位关闭等否定语境。
+- **异常判定分级 & 介入脱敏**：`judge_problems` 每条问题带 `intervenable`——验证码/滑块/职位关闭/未登录等环境类不触发自动介入；有脚本/选择器/解析/fatal 问题才启动无头 Claude。介入前生成脱敏诊断摘要 `data/auto_runs/interventions/_diag_*.md`（姓名/手机号/邮箱脱敏），prompt 不再给完整日志路径；`intervention.max_per_day`（默认 2）限制每日介入次数。
+- **可观测性**：子进程失败时完整 stdout/stderr 落盘 `data/auto_runs/steps/<时间>_<脚本>.log`，日志多打最后 80 行；`_write_status` / `profile.json` / `skill_health.json` / `resume_requests.json` / `self_eval` / `sync_outcomes` 统一原子写；`applications.json` 日志精简（去掉 `detail_head` 等大字段、最多保留 1200 条）；过期截图（30 天）/步骤日志（14 天）自动清理（`config.json → retention`）。
+- **筛选准确性**：新增 `extra_info` 提取（猎聘「其他信息」、智联「行业要求/语言要求」）；`WEAK_OUTSOURCING_TERMS` 增加 `专业技术服务 / 外包服务 / ISV / 本地化落地 / 落地实施`，弱信号阈值 `rules.weak_outsourcing_threshold` 可配（默认 2，命中 → warn，默认不自动投）；薪资上限保护见上；`rules.evaluate` 不再修改传入 job dict（派生字段放返回 dict）。
+- **工程化**：新增 `config_check.py` 配置校验（`auto_run.py` 启动时校验，占位符/类型错误即失败）；`publish_repo.py` 自动同步脱敏副本 + 敏感信息扫描；`tests/` 23 个 unittest（`python -m unittest discover -s tests`）；GitHub 可加 CI 跑单测。

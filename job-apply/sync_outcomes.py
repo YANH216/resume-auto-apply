@@ -19,6 +19,7 @@ import time
 from datetime import datetime
 
 import core
+import waits
 
 EVAL_DIR = core.DATA_DIR / "self_eval"
 OUTCOMES_FILE = EVAL_DIR / "outcomes.json"
@@ -52,7 +53,7 @@ def fetch_liepin() -> dict:
     try:
         c.wait_for("document.readyState === 'complete'", timeout=40)
         c.wait_for("document.body && document.body.innerText.length > 300", timeout=20)
-        time.sleep(2.5)
+        waits.sleep(2.5)
         lines = [ln.strip() for ln in c.body_text().split("\n") if ln.strip()]
         known = ("已投递", "已查看", "面试邀约", "不合适", "感兴趣", "已邀约", "已淘汰")
         pairs: list[tuple[str, str]] = []
@@ -85,7 +86,7 @@ def fetch_zhaopin(recs: list[dict]) -> dict:
     c = core.Chrome("zhaopin", start_url="https://i.zhaopin.com/schedule")
     try:
         c.wait_for("document.readyState === 'complete'", timeout=40)
-        time.sleep(3.5)
+        waits.sleep(3.5)
         lines = [ln.strip() for ln in c.body_text().split("\n") if ln.strip()]
         statuses = ("成功投递", "被查看", "有意向", "邀面试", "不合适", "已查看", "面试")
         for i, ln in enumerate(lines):
@@ -113,7 +114,7 @@ def fetch_job51() -> dict:
         c = core.Chrome("job51", start_url=JOB51_APPLY_URL.format(page=page))
         try:
             c.wait_for("document.readyState === 'complete'", timeout=40)
-            time.sleep(3.0)
+            waits.sleep(3.0)
             items = c.js(
                 r"""
                 (() => [...document.querySelectorAll('a[href]')].map(a => {
@@ -155,7 +156,7 @@ def fetch_boss(recs: list[dict]) -> dict:
     try:
         c.wait_for("document.readyState === 'complete'", timeout=40)
         c.wait_for("document.body && document.body.innerText.length > 300", timeout=20)
-        time.sleep(2.5)
+        waits.sleep(2.5)
         items = c.js(
             r"""
             (() => [...document.querySelectorAll('li')]
@@ -252,7 +253,7 @@ def main() -> int:
     now = datetime.now().isoformat(timespec="seconds")
     for k, v in items.items():
         merged[k] = {**v, "updated_at": now}
-    OUTCOMES_FILE.write_text(json.dumps({"updated_at": now, "items": merged}, ensure_ascii=False, indent=2), encoding="utf-8")
+    core.atomic_write_json(OUTCOMES_FILE, {"updated_at": now, "items": merged})
 
     from collections import Counter
     cnt = Counter(v.get("state") for v in merged.values())

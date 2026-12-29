@@ -21,7 +21,9 @@ import time
 from datetime import datetime
 
 import core
+import job_cache
 import rules
+import waits
 
 JOBS_FILE = core.DATA_DIR / "jobs_boss.json"
 CONFIG_FILE = core.ROOT / "config.json"
@@ -137,11 +139,11 @@ def send_ai_note(c, text: str) -> bool:
         if not focused:
             return False
         c.cmd("Input.insertText", {"text": text})
-        time.sleep(0.8)
+        waits.sleep(0.8)
         # 方式 1：回车发送（BOSS 输入框支持按 Enter 发送）
         c.cmd("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13, "text": "\r"})
         c.cmd("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})
-        time.sleep(1.5)
+        waits.sleep(1.5)
         if text[:12] in c.body_text():
             return True
         # 方式 2：点「发送」按钮（先滚进视口，窗口窄时按钮可能在视口外）
@@ -163,7 +165,7 @@ def send_ai_note(c, text: str) -> bool:
         if not pos:
             return False
         c.mouse_click(pos["x"], pos["y"])
-        time.sleep(1.5)
+        waits.sleep(1.5)
         return text[:12] in c.body_text()
     except Exception:  # noqa: BLE001
         return False
@@ -258,7 +260,7 @@ def process_job(c, job: dict, cfg: dict, submit: bool) -> dict:
         res["after_click_url"] = c.url()[:120]
         c.screenshot(core.SCREEN_DIR / f"boss_{jid}_error_chat.png")
         return res
-    time.sleep(random.uniform(1.0, 1.8))
+    waits.sleep(random.uniform(1.0, 1.8))
 
     note_tpl = (cfg.get("apply") or {}).get("ai_note", "")
     note_ok = False
@@ -271,7 +273,7 @@ def process_job(c, job: dict, cfg: dict, submit: bool) -> dict:
     c.screenshot(core.SCREEN_DIR / f"boss_{jid}_submitted.png")
 
     # 重新打开详情页，按钮变「继续沟通」即成功
-    time.sleep(1.5)
+    waits.sleep(1.5)
     c.goto(job["url"], wait=1.5)
     c.wait_for(
         "(document.querySelector('a.btn-startchat, .btn-startchat')?.innerText || '').includes('继续沟通')",
@@ -289,11 +291,22 @@ def main() -> int:
     parser.add_argument("--submit", action="store_true")
     parser.add_argument("--warn", action="store_true")
     parser.add_argument("--job", action="append", default=None)
+    parser.add_argument("--ignore-daily-cap", action="store_true", help="忽略每日投递上限")
     args = parser.parse_args()
 
     cfg = load_config()
     apply_cfg = cfg.get("apply", {})
-    limit = args.limit if args.limit is not None else apply_cfg.get("daily_limit", 15)
+    daily_limit = int(apply_cfg.get("daily_limit", 15))
+    requested = args.limit if args.limit is not None else daily_limit
+    if args.ignore_daily_cap:
+        limit = requested
+    else:
+        limit, used_today, remain = core.effective_limit("boss", requested, daily_limit)
+        print(f"[INFO] 每日上限 {daily_limit}：今日已投 {used_today} 个，今日剩余 {remain} 个；本次最多 {limit} 个")
+        if limit <= 0:
+            print("[STOP] BOSS直聘今日投递已达每日上限，跳过本次（--ignore-daily-cap 可忽略）")
+            return 0
+    cache_days = int((cfg.get("rules") or {}).get("rejected_cache_days", 7))
 
     if not JOBS_FILE.exists():
         print("没有 data/jobs_boss.json，请先运行 boss_search.py")
@@ -332,10 +345,15 @@ def main() -> int:
         for job in cands:
             if processed >= limit or attempted >= limit * 5:
                 break
+            if not args.job:
+                cached = job_cache.is_rejected("boss", job, cache_days)
+                if cached:
+                    print(f"[跳过缓存] {job['job_id']} | {job.get('title')} | {job.get('company')} -> skipped_cached_rejection | {cached[:120]}")
+                    continue
             if cooldown:
-                delay = random.uniform(apply_cfg.get("min_delay_seconds", 20), apply_cfg.get("max_delay_seconds", 45))
+                delay = waits.apply_delay()
                 print(f"[INFO] 等待 {delay:.0f} 秒…")
-                time.sleep(delay)
+                waits.sleep_raw(delay)
                 cooldown = False
             attempted += 1
             try:
@@ -349,13 +367,15 @@ def main() -> int:
             if str(res.get("status", "")).startswith(("error_", "blocked")):
                 import skill_health
                 skill_health.note("BOSS直聘", f"投递流程异常（{res.get('status')}）", res.get("error") or res.get("detail_head") or "")
-            apps["log"].append(res)
+            apps["log"].append(core.slim_log_entry(res))
             skipped = res["status"] in ("skipped_by_detail_rules", "skipped_by_resume_fit", "contacted_before")
             tag = f"跳过 #{attempted}" if skipped else f"{processed + 1}/{limit}"
             print(f"[{tag}] {job['job_id']} | {job.get('title')} | {job.get('company')} -> {res['status']}"
                   + (f" | {'；'.join(res.get('detail_reasons', []))}" if res.get("detail_reasons") else ""))
 
             if skipped:
+                if not args.job and res["status"] in ("skipped_by_detail_rules", "skipped_by_resume_fit"):
+                    job_cache.mark_rejected("boss", job, res.get("detail_reasons") or res["status"], cache_days)
                 core.save_applications(apps)
                 continue
             processed += 1

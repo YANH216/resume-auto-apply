@@ -6,6 +6,7 @@ from __future__ import annotations
 import time
 
 import core
+import waits
 from platforms import PLATFORMS
 
 TARGETS = ["boss", "zhaopin", "job51"]
@@ -18,7 +19,7 @@ def main() -> int:
         try:
             c = core.Chrome(key, start_url=url)
             try:
-                time.sleep(2)
+                waits.sleep(2)
                 print(f"[{info['name']}] 已打开: {c.url()[:90]} | {c.title()[:40]}")
             finally:
                 c.close()

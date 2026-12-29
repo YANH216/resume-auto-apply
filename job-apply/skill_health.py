@@ -32,7 +32,7 @@ def note(platform: str, reason: str, detail: str = "") -> None:
                 "detail": str(detail)[:300],
             })
             data["events"] = events[-200:]
-            HEALTH_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            core.atomic_write_json(HEALTH_FILE, data)
     except Exception:  # noqa: BLE001
         pass
     print(f"[SKILL_UPDATE_NEEDED] 平台={platform}｜原因={reason}" + (f"｜详情={str(detail)[:120]}" if detail else ""))

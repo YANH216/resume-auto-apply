@@ -11,10 +11,12 @@
 
 from __future__ import annotations
 
+import argparse
 import sys
 import time
 
 import core
+import waits
 from platforms import PLATFORMS
 
 ORDER = ["liepin", "boss", "zhaopin", "job51"]
@@ -44,7 +46,7 @@ def open_and_check(key: str) -> bool:
             c.wait_for("document.body && document.body.innerText.length > 200", timeout=15)
         except Exception:  # noqa: BLE001
             pass
-        time.sleep(1.5)
+        waits.sleep(1.5)
         ok = _check(c, info)
         if not ok:
             c.goto(info.get("login_url") or info["home_url"], wait=2.0)
@@ -52,7 +54,7 @@ def open_and_check(key: str) -> bool:
                 c.cmd("Page.bringToFront")
             except Exception:  # noqa: BLE001
                 pass
-            time.sleep(1.5)
+            waits.sleep(1.5)
             ok = _check(c, info)
         print(f"[{info['name']}] {'✅ 已登录' if ok else '❌ 未登录 → 已打开登录页（Chrome 窗口对应标签页），请扫码登录'}")
         return ok
@@ -74,6 +76,10 @@ def _tile_windows() -> None:
 
 
 def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--wait-seconds", type=float, default=300,
+                    help="未登录时等待扫码的最长秒数（默认 300；定时任务传小值避免无人值守白等）")
+    args = ap.parse_args()
     status = {key: open_and_check(key) for key in ORDER}
     _tile_windows()
     pending = [k for k in ORDER if not status[k]]
@@ -81,10 +87,11 @@ def main() -> int:
         print("[OK] 四个平台均已登录，可以直接开始投递流程。")
         return 0
 
-    print("[INFO] 等待未登录平台完成扫码（最多 5 分钟）…")
-    deadline = time.time() + 300
+    wait_s = max(0.0, float(args.wait_seconds))
+    print(f"[INFO] 等待未登录平台完成扫码（最多 {int(wait_s)} 秒）…")
+    deadline = time.time() + wait_s
     while pending and time.time() < deadline:
-        time.sleep(3)
+        waits.sleep(3)
         for key in list(pending):
             info = PLATFORMS[key]
             c = core.Chrome(key)

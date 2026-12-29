@@ -53,6 +53,8 @@ WEAK_OUTSOURCING_TERMS = [
     "解决方案", "系统集成", "IT服务", "信息技术服务", "人力资源服务", "人才服务",
     "技术服务", "科技推广服务", "咨询", "实施", "交付", "甲方", "客户方",
     "供应商", "众包", "承接",
+    # 2026-12-29 补充：外包/驻场常见的「专业技术服务」行业、ISV 本地化落地实施表述
+    "专业技术服务", "外包服务", "isv", "本地化落地", "落地实施",
 ]
 
 # 工厂/工业管理系统类岗位（用户要求直接排除）：WMS/WCS/MES/MOM/PLM/ERP/工控/工厂/车间/产线等
@@ -89,7 +91,10 @@ DEFAULT_RULES = {
     "exclude_outsourcing": True,     # 强外包词/外包名单 直接排除
     "exclude_headhunter": False,     # 是否排除猎头岗（匿名“某…”公司）
     "salary_min_k": 0,               # 无匹配城市期望时的兜底薪资下限（K）；0=不设底线（期望底线来自 profile.json → expectations）
-    "require_months": 13,            # 硬性要求：必须标注 13 薪及以上（14/15/16 薪也算）
+    "salary_upper_ratio": 1.5,       # 薪资上限保护：岗位薪资下限 > 期望上限 × 该倍数 → 排除（0=关闭）
+    "require_months": 13,            # 硬性要求：必须标注 13 薪及以上（14/15/16 薪也算；0=不要求）
+    "weak_outsourcing_threshold": 2, # 弱外包信号命中多少个 → 警告（warn 默认不会自动投）
+    "rejected_cache_days": 7,        # 详情页淘汰缓存 TTL（天；0=关闭）
     "max_age_days": 60,              # 超过此天数未更新 → 排除（疑似僵尸岗）
     "warn_age_days": 30,             # 超过此天数未更新 → 警告
     "inactive_warn_days": 14,        # 招聘者超过此天数未上线 → 警告
@@ -252,7 +257,9 @@ def is_headhunter(job: dict) -> bool:
 def evaluate(job: dict, rules: dict | None = None, card_level: bool = False) -> dict:
     """返回 {verdict: ok|warn|exclude, exclude_reasons, warn_reasons, tags}。
 
-    card_level=True：只做卡片级预筛（不检查薪资/时间/活跃度/JD 长度，这些要详情页才知道）。
+    不修改传入的 job；薪资/猎头等派生字段放在返回 dict 里（调用方 job.update(ev) 即可拿到）。
+    card_level=True：卡片级预筛——只校验卡片上已经有的字段：薪资/薪数（有薪资文案时）、发布时间、
+    招聘者活跃度；没有的字段跳过、交给详情页复核（例如 BOSS 卡片没有薪资 → 不校验薪资）。
     """
     cfg = dict(DEFAULT_RULES)
     cfg.update(rules or {})
@@ -263,7 +270,8 @@ def evaluate(job: dict, rules: dict | None = None, card_level: bool = False) -> 
     edu = job.get("edu") or ""
     jd = job.get("jd_text") or ""
     company_text = job.get("company_text") or ""
-    text_all = "\n".join([title, jd, company_text])
+    extra_info = job.get("extra_info") or ""
+    text_all = "\n".join([title, jd, company_text, extra_info])
     exclude_reasons: list[str] = []
     warn_reasons: list[str] = []
     tags: list[str] = []
@@ -296,7 +304,7 @@ def evaluate(job: dict, rules: dict | None = None, card_level: bool = False) -> 
         exclude(f"学历要求{edu}")
 
     # 2.5) 工厂/工业管理系统类岗位（用户要求直接排除）
-    factory_text = "\n".join([title, jd, company_text, job.get("publisher_seg") or ""])
+    factory_text = "\n".join([title, jd, company_text, extra_info, job.get("publisher_seg") or ""])
     f_hits: list[str] = []
     for t in FACTORY_TERMS:
         if re.fullmatch(r"[A-Za-z0-9 +#./-]+", t):
@@ -347,10 +355,12 @@ def evaluate(job: dict, rules: dict | None = None, card_level: bool = False) -> 
         else:
             tags.append("外包信号:" + "/".join(out_terms[:3]))
 
-    # 6) 弱外包信号
-    weak = [t for t in WEAK_OUTSOURCING_TERMS if t in text_all]
-    if len(weak) >= 3:
-        warn("外包弱信号较多：" + "、".join(weak[:4]))
+    # 6) 弱外包信号（命中数量达到阈值 → warn；warn 默认不会被自动投递）
+    weak_all = [t for t in WEAK_OUTSOURCING_TERMS if t in text_all or t.lower() in text_all.lower()]
+    weak = list(dict.fromkeys(weak_all))
+    weak_threshold = int(cfg.get("weak_outsourcing_threshold") or 3)
+    if weak_threshold > 0 and len(weak) >= weak_threshold:
+        warn("外包弱信号较多：" + "、".join(weak[:5]))
     elif weak:
         tags.append("弱信号:" + "/".join(weak[:3]))
 
@@ -358,7 +368,6 @@ def evaluate(job: dict, rules: dict | None = None, card_level: bool = False) -> 
     salary_text = job.get("salary_text") or ""
     smin, smax = parse_salary(salary_text)
     months = parse_months(salary_text)
-    job["salary_min_k"], job["salary_max_k"], job["salary_months"] = smin, smax, months
     if (
         smax is not None
         and smax >= cfg["high_salary_low_bar_k"]
@@ -368,51 +377,64 @@ def evaluate(job: dict, rules: dict | None = None, card_level: bool = False) -> 
         warn("高薪但零门槛（疑似虚假/引流岗）")
     # 硬性要求：薪资下限 ≥ 期望职位里对应城市的底线，且明确标注 ≥ require_months 薪
     exp_min_k = cfg["salary_min_k"]
+    exp_max_k = 0.0
     exp_city = ""
     location = job.get("location") or ""
     for e in (load_profile().get("expectations") or cfg.get("expectations", [])):
         names = [e.get("city", "")] + list(e.get("aliases", []))
         if any(n and n in location for n in names):
             exp_min_k = e.get("salary_min_k", exp_min_k)
+            try:
+                exp_max_k = float(e.get("salary_max_k") or 0)
+            except Exception:  # noqa: BLE001
+                exp_max_k = 0.0
             exp_city = e.get("city", "")
             break
-    job["salary_expected_min_k"] = exp_min_k
-    if not card_level:
+    exp_min_k = float(exp_min_k or 0)
+    need_m = cfg.get("require_months") or 0
+    upper_ratio = 0.0
+    try:
+        upper_ratio = float(cfg.get("salary_upper_ratio") or 0)
+    except Exception:  # noqa: BLE001
+        upper_ratio = 0.0
+
+    def check_salary(detail: bool) -> None:
+        """薪资/薪数校验：card_level 时只校验卡片上确实有值的情况；详情页做完整校验。"""
         if smin is None:
-            need_m = cfg.get("require_months") or 0
-            tip = f"{exp_min_k:g}K+" if exp_min_k else "期望"
-            exclude(f"未标注薪资/薪数，无法确认是否满足期望（{tip} 且 {need_m} 薪）" if need_m else f"未标注薪资/薪数，无法确认是否满足期望（{tip}）")
-        else:
-            if smin < exp_min_k:
-                where = f"（{exp_city}期望）" if exp_city else ""
-                exclude(f"薪资下限 {smin:g}K 低于期望底线 {exp_min_k}K{where}（{salary_text}）")
-            need_m = cfg.get("require_months") or 0
-            if need_m:
-                if months is None:
-                    exclude(f"未标注 13 薪及以上（{salary_text}）")
-                elif months < need_m:
-                    exclude(f"薪数 {months} 薪低于 {need_m} 薪（{salary_text}）")
+            if detail:
+                tip = f"{exp_min_k:g}K+" if exp_min_k else "期望"
+                exclude(f"未标注薪资/薪数，无法确认是否满足期望（{tip} 且 {need_m} 薪）" if need_m else f"未标注薪资/薪数，无法确认是否满足期望（{tip}）")
+            return
+        if exp_min_k and smin < exp_min_k:
+            where = f"（{exp_city}期望）" if exp_city else ""
+            exclude(f"薪资下限 {smin:g}K 低于期望底线 {exp_min_k:g}K{where}（{salary_text}）")
+        if exp_max_k and upper_ratio > 0 and smin > exp_max_k * upper_ratio:
+            where = f"（{exp_city}期望上限 {exp_max_k:g}K）" if exp_city else f"（期望上限 {exp_max_k:g}K）"
+            exclude(f"薪资下限 {smin:g}K 高于期望上限的 {upper_ratio:g} 倍{where}（{salary_text}）")
+        if need_m:
+            if months is None:
+                # 卡片上通常带完整薪资文案（含「·13薪」）；只有标记了 card_salary_known 的平台才在卡片级按缺省排除
+                if detail or job.get("card_salary_known"):
+                    exclude(f"未标注 {need_m} 薪及以上（{salary_text}）")
+            elif months < need_m:
+                exclude(f"薪数 {months} 薪低于 {need_m} 薪（{salary_text}）")
 
-        # 8) 更新时间（僵尸岗）
-        age = parse_days(job.get("posted_text") or "")
-        if age is not None:
-            if age >= cfg["max_age_days"]:
-                exclude(f"职位已 {age} 天未更新（疑似僵尸岗）")
-            elif age >= cfg["warn_age_days"]:
-                warn(f"职位已 {age} 天未更新")
-
-        # 9) 招聘者活跃度
-        act = parse_days(job.get("active_text") or "")
-        if act is not None and act >= cfg["inactive_warn_days"]:
-            warn(f"招聘者约 {act} 天未上线")
-
-        # 10) JD 空泛
-        if jd and len(jd) < cfg["min_jd_chars"]:
-            warn(f"JD 过于简短（{len(jd)} 字）")
+    # 卡片级：只校验卡片已有字段；详情级：完整校验
+    check_salary(detail=not card_level)
+    age = parse_days(job.get("posted_text") or "")
+    if age is not None:
+        if age >= cfg["max_age_days"]:
+            exclude(f"职位已 {age} 天未更新（疑似僵尸岗）")
+        elif age >= cfg["warn_age_days"]:
+            warn(f"职位已 {age} 天未更新")
+    act = parse_days(job.get("active_text") or "")
+    if act is not None and act >= cfg["inactive_warn_days"]:
+        warn(f"招聘者约 {act} 天未上线")
+    if not card_level and jd and len(jd) < cfg["min_jd_chars"]:
+        warn(f"JD 过于简短（{len(jd)} 字）")
 
     # 11) 猎头岗
     hh = is_headhunter(job)
-    job["is_headhunter"] = hh
     if hh:
         tags.append("猎头岗")
     if hh and cfg["exclude_headhunter"]:
@@ -424,6 +446,13 @@ def evaluate(job: dict, rules: dict | None = None, card_level: bool = False) -> 
         "exclude_reasons": exclude_reasons,
         "warn_reasons": warn_reasons,
         "tags": tags,
+        "salary_min_k": smin,
+        "salary_max_k": smax,
+        "salary_months": months,
+        "salary_expected_min_k": exp_min_k,
+        "salary_expected_max_k": exp_max_k,
+        "expected_city": exp_city,
+        "is_headhunter": hh,
     }
 
 

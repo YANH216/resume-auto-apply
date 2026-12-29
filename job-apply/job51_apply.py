@@ -30,8 +30,10 @@ import time
 from datetime import datetime
 
 import core
+import job_cache
 import rules
 import slider_track
+import waits
 from job51_search import normalize_salary
 
 JOBS_FILE = core.DATA_DIR / "jobs_job51.json"
@@ -222,14 +224,14 @@ def drag_slider(c) -> bool:
             # 等判定：通过后页面会自动跳回原页面
             deadline = time.time() + 10.0
             while time.time() < deadline:
-                time.sleep(0.6)
+                waits.sleep(0.6)
                 if not is_captcha_page(c):
-                    time.sleep(1.0)
+                    waits.sleep(1.0)
                     return True
         else:
             print(f"[INFO] 检测到滑块验证，自动拖动通过（{pos.get('cls', '')}）…")
             c.mouse_drag(pos["x"], pos["y"], pos["tx"], pos["ty"], steps=36, step_delay=0.02)
-            time.sleep(2.0)
+            waits.sleep(2.0)
             if not is_captcha_page(c):
                 return True
         # 失败：刷新页面拿一张新验证码再试（验证失败后组件停在 fail 态，不刷新拖不了）
@@ -240,7 +242,7 @@ def drag_slider(c) -> bool:
                 if cur.startswith("http"):
                     c.goto(cur, wait=3.0)
                     c.wait_for("!!document.querySelector('#aliyunCaptcha-sliding-slider')", timeout=15)
-                    time.sleep(1.2)
+                    waits.sleep(1.2)
             except Exception:  # noqa: BLE001
                 pass
     if is_captcha_page(c):
@@ -268,9 +270,9 @@ def wait_captcha_clear(c, wait_s: float) -> bool:
     print(f"[WARN] 51job 弹出滑块访问验证：请在 Chrome 的「51job」标签页手动拖动滑块（最多等 {wait_s:.0f} 秒）…")
     deadline = time.time() + wait_s
     while time.time() < deadline:
-        time.sleep(2.0)
+        waits.sleep(2.0)
         if not is_captcha_page(c):
-            time.sleep(1.0)
+            waits.sleep(1.0)
             return True
     return False
 
@@ -281,7 +283,7 @@ def fetch_applied_ids(c, max_pages: int = 4) -> set[str]:
     for page in range(1, max_pages + 1):
         c.goto(MY_APPLY_URL.format(page=page), wait=2.2)
         c.wait_for("document.body && document.body.innerText.length > 200", timeout=20)
-        time.sleep(0.8)
+        waits.sleep(0.8)
         page_ids = c.js(
             r"""(() => [...document.querySelectorAll('a[href]')].map(a => {
                    const m = (a.getAttribute('href') || '').match(/\/all\/(\d+)\.html/);
@@ -304,7 +306,7 @@ def handle_apply_dialogs(c, res: dict) -> tuple[bool, str]:
     clicked_any = False
     seen: list[dict] = res.setdefault("dialogs_seen", [])
     for _ in range(4):
-        time.sleep(0.35)
+        waits.sleep(0.35)
         dialogs = c.js(DIALOG_JS) or []
         dialogs = [d for d in dialogs if (d.get("text") or d.get("btns"))]
         if not dialogs:
@@ -350,7 +352,7 @@ def handle_apply_dialogs(c, res: dict) -> tuple[bool, str]:
             b = next((x for x in btns if x["t"] in ("我知道了", "知道了", "好的")), btns[0])
             c.mouse_click(b["x"], b["y"])
             seen.append({"cls": d.get("cls"), "text": text[:120], "action": "dismiss:" + b["t"]})
-            time.sleep(0.4)
+            waits.sleep(0.4)
             continue
 
         # 其他弹窗（不确定）：记录后停止
@@ -369,7 +371,7 @@ def wait_apply_result(c, timeout: float = 10.0) -> dict:
             last = {}
         if last.get("success") or last.get("btnApplied"):
             return last
-        time.sleep(0.6)
+        waits.sleep(0.6)
     return last
 
 
@@ -389,14 +391,14 @@ def process_job(c, job: dict, cfg: dict, submit: bool, captcha_wait: float = 90.
             c.screenshot(core.SCREEN_DIR / f"job51_{jid}_captcha.png")
             return res
         c.wait_for("document.readyState === 'complete'", timeout=15)
-        time.sleep(1.5)
+        waits.sleep(1.5)
     c.wait_for("document.body && document.body.innerText.length > 300", timeout=20)
     c.wait_for(
         "!!document.querySelector('.apply-btn-new, .jobapply-wrapper')"
         " || /职位已失效|该职位已下线|职位不存在/.test(document.body.innerText || '')",
         timeout=10,
     )
-    time.sleep(0.8)
+    waits.sleep(0.8)
     detail = c.js(DETAIL_JS) or {}
     res["detail_url"] = detail.get("url", "")
     res["detail_head"] = detail.get("head", "")
@@ -473,7 +475,7 @@ def process_job(c, job: dict, cfg: dict, submit: bool, captcha_wait: float = 90.
         res["status"] = "error_no_apply_button"
         return res
     c.mouse_click(pos["x"], pos["y"])
-    time.sleep(1.5)  # 等弹窗出现
+    waits.sleep(1.5)  # 等弹窗出现
 
     res["dialogs_seen"] = []
     clicked_any, abort = handle_apply_dialogs(c, res)
@@ -493,7 +495,7 @@ def process_job(c, job: dict, cfg: dict, submit: bool, captcha_wait: float = 90.
     c.screenshot(core.SCREEN_DIR / f"job51_{jid}_submitted.png")
 
     # 5) 重新打开详情页核对按钮是否变成「已投递」
-    time.sleep(1.2)
+    waits.sleep(1.2)
     after_btn = ""
     try:
         c.goto(job["url"], wait=2.8)
@@ -526,11 +528,22 @@ def main() -> int:
     parser.add_argument("--no-remote-check", action="store_true", help="不读 51job「我的申请」页做去重")
     parser.add_argument("--captcha-wait", type=float, default=90.0,
                         help="遇到 51job 滑块访问验证时，等手动验证的最长秒数（默认 90；0=立即停止）")
+    parser.add_argument("--ignore-daily-cap", action="store_true", help="忽略每日投递上限")
     args = parser.parse_args()
 
     cfg = load_config()
     apply_cfg = cfg.get("apply", {})
-    limit = args.limit if args.limit is not None else apply_cfg.get("daily_limit", 15)
+    daily_limit = int(apply_cfg.get("daily_limit", 15))
+    requested = args.limit if args.limit is not None else daily_limit
+    if args.ignore_daily_cap:
+        limit = requested
+    else:
+        limit, used_today, remain = core.effective_limit("job51", requested, daily_limit)
+        print(f"[INFO] 每日上限 {daily_limit}：今日已投 {used_today} 个，今日剩余 {remain} 个；本次最多 {limit} 个")
+        if limit <= 0:
+            print("[STOP] 前程无忧今日投递已达每日上限，跳过本次（--ignore-daily-cap 可忽略）")
+            return 0
+    cache_days = int((cfg.get("rules") or {}).get("rejected_cache_days", 7))
 
     if not JOBS_FILE.exists():
         print("没有 data/jobs_job51.json，请先运行 job51_search.py")
@@ -588,6 +601,11 @@ def main() -> int:
         for job in cands:
             if processed >= limit or attempted >= limit * 5:
                 break
+            if not args.job:
+                cached = job_cache.is_rejected("job51", job, cache_days)
+                if cached:
+                    print(f"[跳过缓存] {job['job_id']} | {job.get('title')} | {job.get('company')} -> skipped_cached_rejection | {cached[:120]}")
+                    continue
             if cooldown:
                 if args.submit:
                     if cooldown_long:
@@ -596,9 +614,9 @@ def main() -> int:
                         lo, hi = 8.0, 15.0
                 else:
                     lo, hi = 8.0, 15.0  # 演练也放慢节奏（实测 ~4.5 秒/个、连开 6 个详情页会触发 51job 滑块风控）
-                delay = random.uniform(lo, hi)
+                delay = min(random.uniform(lo, hi) * waits.scale(), waits.max_single())
                 print(f"[INFO] 等待 {delay:.0f} 秒…")
-                time.sleep(delay)
+                waits.sleep_raw(delay)
                 cooldown = False
             attempted += 1
             try:
@@ -612,7 +630,7 @@ def main() -> int:
             if str(res.get("status", "")).startswith(("error_", "blocked")):
                 import skill_health
                 skill_health.note("前程无忧", f"投递流程异常（{res.get('status')}）", res.get("error") or res.get("detail_head") or "")
-            apps["log"].append(res)
+            apps["log"].append(core.slim_log_entry(res))
             extra = ""
             if res.get("detail_reasons"):
                 extra = " | " + "；".join(res["detail_reasons"])
@@ -635,6 +653,8 @@ def main() -> int:
             if res["status"] in (
                 "skipped_by_detail_rules", "skipped_by_resume_fit", "applied_on_page_before", "job_closed",
             ):
+                if not args.job and res["status"] in ("skipped_by_detail_rules", "skipped_by_resume_fit", "job_closed"):
+                    job_cache.mark_rejected("job51", job, res.get("detail_reasons") or res["status"], cache_days)
                 core.save_applications(apps)
                 cooldown = True
                 cooldown_long = False
@@ -657,7 +677,7 @@ def main() -> int:
 
         # 真实投递后，到「我的申请」页核对
         if submitted and args.submit and not args.no_remote_check:
-            time.sleep(2)
+            waits.sleep(2)
             try:
                 fresh = fetch_applied_ids(c)
                 for jid in submitted:

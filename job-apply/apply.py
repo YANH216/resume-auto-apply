@@ -19,7 +19,9 @@ import time
 from datetime import datetime
 
 import core
+import job_cache
 import rules
+import waits
 
 JOBS_FILE = core.DATA_DIR / "jobs.json"
 CONFIG_FILE = core.ROOT / "config.json"
@@ -36,6 +38,17 @@ DETAIL_JS = r"""
     if (i >= 0 && k > i + 4 && k < jdEnd) jdEnd = k;
   }
   const jd = i >= 0 ? text.slice(i + 4, jdEnd).trim() : '';
+  // 「其他信息」段（语言要求 / 行业要求等）：外包/行业信号识别用
+  let extra = '';
+  const oi = text.indexOf('其他信息');
+  if (oi >= 0) {
+    let oe = Math.min(text.length, oi + 600);
+    for (const m of ['猎聘温馨提示', '猜你喜欢', '相关推荐', '相似职位']) {
+      const k = text.indexOf(m, oi + 4);
+      if (k > oi + 4 && k < oe) oe = k;
+    }
+    extra = text.slice(oi + 4, oe).replace(/\n+/g, ' ').trim();
+  }
   let cStart = -1;
   for (const m of ['公司简介', '企业介绍', '公司介绍']) {
     const k = text.indexOf(m, i >= 0 ? i : 0);
@@ -60,6 +73,7 @@ DETAIL_JS = r"""
     url: location.href,
     jd_text: jd,
     company_text: comp,
+    extra_info: extra.slice(0, 250),
     recruiter: recLine.slice(0, 120),
     posted_text: posted,
     active_text: active,
@@ -112,7 +126,7 @@ def send_ai_note(c, text: str) -> bool:
         if not focused:
             return False
         c.cmd("Input.insertText", {"text": text})
-        time.sleep(0.8)
+        waits.sleep(0.8)
         return True
 
     def _click_send() -> bool:
@@ -145,19 +159,19 @@ def send_ai_note(c, text: str) -> bool:
             if not _focus_insert():
                 return False
             _click_send()
-            time.sleep(1.2)
+            waits.sleep(1.2)
             for _ in range(8):
                 if _msg_sent():
                     return True
-                time.sleep(0.5)
+                waits.sleep(0.5)
             # 备用：回车发送
             _focus_insert()
             _press_enter()
-            time.sleep(1.2)
+            waits.sleep(1.2)
             for _ in range(6):
                 if _msg_sent():
                     return True
-                time.sleep(0.5)
+                waits.sleep(0.5)
         # 没发出去：清掉输入框残留，避免留下草稿
         try:
             c.js("""(() => { const ta = document.querySelector('textarea.im-ui-textarea, .ant-im-modal textarea'); if (ta) { ta.focus(); ta.select(); } return true; })()""")
@@ -203,6 +217,7 @@ def process_job(c, job: dict, cfg: dict, submit: bool, resume_contacted: bool = 
     detail = c.js(DETAIL_JS) or {}
     res["detail_head"] = detail.get("head", "")
     res["recruiter"] = detail.get("recruiter", "")
+    res["extra_info"] = detail.get("extra_info", "")
     res["apply_btn"] = detail.get("apply_btn", "")
     res["posted_text"] = detail.get("posted_text", "")
     res["active_text"] = detail.get("active_text", "")
@@ -213,6 +228,7 @@ def process_job(c, job: dict, cfg: dict, submit: bool, resume_contacted: bool = 
         "jd_text": detail.get("jd_text", ""),
         "company_text": detail.get("company_text", ""),
         "recruiter_text": detail.get("recruiter", ""),
+        "extra_info": detail.get("extra_info", ""),
         "posted_text": detail.get("posted_text", ""),
         "active_text": detail.get("active_text", ""),
         "is_headhunter_detail": detail.get("is_headhunter_detail", False),
@@ -256,7 +272,7 @@ def process_job(c, job: dict, cfg: dict, submit: bool, resume_contacted: bool = 
         res["status"] = "error_chat_not_open"
         c.screenshot(core.SCREEN_DIR / f"apply_{jid}_error_chat.png")
         return res
-    time.sleep(random.uniform(1.0, 2.0))
+    waits.sleep(random.uniform(1.0, 2.0))
 
     # 4.5) 真实投递时，先发一条“AI 投递”说明
     if submit:
@@ -266,7 +282,7 @@ def process_job(c, job: dict, cfg: dict, submit: bool, resume_contacted: bool = 
                 "{company}", (job.get("company") or "").strip()
             )
             res["note_sent"] = send_ai_note(c, msg)
-            time.sleep(random.uniform(0.6, 1.2))
+            waits.sleep(random.uniform(0.6, 1.2))
 
     # 5) 发简历 → 打开「选择附件简历」弹窗
     c.js("document.querySelector('.chatwin-action .action-resume')?.click()")
@@ -274,7 +290,7 @@ def process_job(c, job: dict, cfg: dict, submit: bool, resume_contacted: bool = 
         res["status"] = "error_no_apply_modal"
         c.screenshot(core.SCREEN_DIR / f"apply_{jid}_error_modal.png")
         return res
-    time.sleep(random.uniform(0.8, 1.6))
+    waits.sleep(random.uniform(0.8, 1.6))
 
     if not submit:
         c.screenshot(core.SCREEN_DIR / f"apply_{jid}_dryrun.png")
@@ -294,7 +310,7 @@ def process_job(c, job: dict, cfg: dict, submit: bool, resume_contacted: bool = 
         res["status"] = "error_apply_button_missing"
         return res
     c.mouse_click(pos["x"], pos["y"])
-    time.sleep(random.uniform(3.0, 4.5))
+    waits.sleep(random.uniform(3.0, 4.5))
     c.screenshot(core.SCREEN_DIR / f"apply_{jid}_submitted.png")
     after = c.js(
         """(() => {
@@ -320,11 +336,23 @@ def main() -> int:
     parser.add_argument("--job", action="append", default=None, help="只处理指定 job_id，可重复")
     parser.add_argument("--resume-contacted", action="store_true",
                         help="按钮已是「继续聊」的岗位也继续投递（演练点过聊一聊后再次正式投递时用）")
+    parser.add_argument("--ignore-daily-cap", action="store_true",
+                        help="忽略每日投递上限（默认跨多次运行累计 config.apply.daily_limit）")
     args = parser.parse_args()
 
     cfg = load_config()
     apply_cfg = cfg.get("apply", {})
-    limit = args.limit if args.limit is not None else apply_cfg.get("daily_limit", 15)
+    daily_limit = int(apply_cfg.get("daily_limit", 15))
+    requested = args.limit if args.limit is not None else daily_limit
+    if args.ignore_daily_cap:
+        limit = requested
+    else:
+        limit, used_today, remain = core.effective_limit("liepin", requested, daily_limit)
+        print(f"[INFO] 每日上限 {daily_limit}：今日已投 {used_today} 个，今日剩余 {remain} 个；本次最多 {limit} 个")
+        if limit <= 0:
+            print("[STOP] 猎聘今日投递已达每日上限，跳过本次（--ignore-daily-cap 可忽略）")
+            return 0
+    cache_days = int((cfg.get("rules") or {}).get("rejected_cache_days", 7))
 
     if not JOBS_FILE.exists():
         print("没有 data/jobs.json，请先运行 search.py")
@@ -375,13 +403,15 @@ def main() -> int:
         for job in cands:
             if processed >= limit or attempted >= limit * 5:
                 break
+            if not args.job:
+                cached = job_cache.is_rejected("liepin", job, cache_days)
+                if cached:
+                    print(f"[跳过缓存] {job['job_id']} | {job.get('title')} | {job.get('company')} -> skipped_cached_rejection | {cached[:120]}")
+                    continue
             if cooldown:
-                delay = random.uniform(
-                    apply_cfg.get("min_delay_seconds", 20),
-                    apply_cfg.get("max_delay_seconds", 45),
-                )
+                delay = waits.apply_delay()
                 print(f"[INFO] 等待 {delay:.0f} 秒…")
-                time.sleep(delay)
+                waits.sleep_raw(delay)
                 cooldown = False
             attempted += 1
 
@@ -396,12 +426,14 @@ def main() -> int:
             if str(res.get("status", "")).startswith(("error_", "blocked")):
                 import skill_health
                 skill_health.note("猎聘", f"投递流程异常（{res.get('status')}）", res.get("error") or res.get("detail_head") or "")
-            apps["log"].append(res)
+            apps["log"].append(core.slim_log_entry(res))
             print(f"[{processed + 1}/{limit}] {job['job_id']} | {job.get('title')} | {job.get('company')} -> {res['status']}"
                   + (f" | {'；'.join(res.get('detail_reasons', []))}" if res.get("detail_reasons") else ""))
 
             # 被详情规则/简历匹配筛掉 / 已聊过的不占名额
             if res["status"] in ("skipped_by_detail_rules", "skipped_by_resume_fit", "contacted_before"):
+                if not args.job and res["status"] in ("skipped_by_detail_rules", "skipped_by_resume_fit"):
+                    job_cache.mark_rejected("liepin", job, res.get("detail_reasons") or res["status"], cache_days)
                 core.save_applications(apps)
                 continue
             processed += 1
@@ -425,7 +457,7 @@ def main() -> int:
 
         # 最后到「我的投递」页核对
         if submitted:
-            time.sleep(2)
+            waits.sleep(2)
             try:
                 fresh = fetch_record_ids(c)
                 for jid in submitted:

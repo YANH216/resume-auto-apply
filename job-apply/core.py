@@ -13,8 +13,10 @@ import base64
 import json
 import os
 import random
+import shutil
 import socket
 import subprocess
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -29,7 +31,34 @@ RECON_DIR = DATA_DIR / "recon"
 SCREEN_DIR = DATA_DIR / "screenshots"
 LOCK_DIR = DATA_DIR / ".locks"
 APPLICATIONS_FILE = DATA_DIR / "applications.json"
-CHROME_EXE = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+
+
+def find_chrome() -> Path:
+    """定位 Chrome 可执行文件：环境变量 CHROME_EXE → 常见安装路径 → PATH 里的 chrome/msedge。"""
+    env = os.environ.get("CHROME_EXE")
+    if env and Path(env).exists():
+        return Path(env)
+    cands = [
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
+        Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+        Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+    ]
+    for p in cands:
+        try:
+            if str(p) and p.exists():
+                return p
+        except OSError:
+            continue
+    for name in ("chrome", "google-chrome", "chromium", "msedge"):
+        w = shutil.which(name)
+        if w:
+            return Path(w)
+    return cands[0]
+
+
+CHROME_EXE = find_chrome()
 
 SHARED_PORT = 9333
 SHARED_PROFILE = PROFILE_DIR / "liepin"  # 所有平台共用的常驻 Chrome 窗口（已登录猎聘的资料目录）
@@ -204,19 +233,57 @@ class Chrome:
         )
 
     # ---------- 基础指令 ----------
+    def _reconnect(self, attempts: int = 2, delay: float = 0.6) -> bool:
+        """websocket 断开/超时后尝试重新接管同一个平台标签页（不关 Chrome）。"""
+        for _ in range(max(1, attempts)):
+            try:
+                self.close()
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(delay)
+            try:
+                self._connect_page(None)
+                return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
+
     def cmd(self, method: str, params: dict | None = None, timeout: float = 30):
-        self._msg_id = getattr(self, "_msg_id", 0) + 1
-        mid = self._msg_id
-        self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            msg = json.loads(self.ws.recv())
-            if msg.get("id") != mid:
-                continue  # 事件或其他消息，忽略
-            if "error" in msg:
-                raise RuntimeError(f"CDP {method} 失败: {msg['error']}")
-            return msg.get("result", {})
-        raise TimeoutError(f"CDP {method} 超时")
+        """发一条 CDP 指令；连接类异常时自动重连并重试一次（Input.* 不重试，避免重复点击/输入）。"""
+        attempts = 1 if method.startswith("Input.") or method in ("Browser.close",) else 2
+        last_exc: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                self._msg_id = getattr(self, "_msg_id", 0) + 1
+                mid = self._msg_id
+                self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+                deadline = time.time() + timeout
+                while time.time() < deadline:
+                    try:
+                        raw = self.ws.recv()
+                    except Exception as exc:  # websocket 超时/断开 → 连接类异常
+                        raise ConnectionError(f"CDP 连接异常（{method}）: {type(exc).__name__}: {exc}") from exc
+                    if not raw:
+                        raise ConnectionError(f"CDP 连接已关闭（{method}）")
+                    msg = json.loads(raw)
+                    if msg.get("id") != mid:
+                        continue  # 事件或其他消息，忽略
+                    if "error" in msg:
+                        raise RuntimeError(f"CDP {method} 失败: {msg['error']}")
+                    return msg.get("result", {})
+                raise TimeoutError(f"CDP {method} 超时")
+            except RuntimeError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if attempt + 1 >= attempts:
+                    raise
+                if not self._reconnect():
+                    raise
+                # 重连成功 → 重试一次
+        if last_exc:
+            raise last_exc
+        raise RuntimeError(f"CDP {method} 失败")
 
     def js(self, expression: str):
         """在页面里执行 JS 并返回值。"""
@@ -506,6 +573,88 @@ def load_applications() -> dict:
     return {"applied": {}, "log": []}
 
 
+def atomic_write_json(path: Path, data, indent: int = 2) -> None:
+    """原子写 JSON：写临时文件后 os.replace，避免写一半被中断留下坏 JSON。"""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=indent), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+_LOG_DROP_KEYS = ("detail_head", "jd_text", "detail_text", "card_text", "raw_expectations")
+MAX_APP_LOG = 1200  # applications.json 里 log 最多保留的条数（更早的丢弃）
+
+
+def slim_log_entry(entry) -> dict:
+    """精简投递日志条目：去掉 detail_head 等大字段并截断超长字符串，避免 applications.json 无限膨胀。"""
+    if not isinstance(entry, dict):
+        return {"value": str(entry)[:300]}
+    out: dict = {}
+    for k, v in entry.items():
+        if k in _LOG_DROP_KEYS:
+            continue
+        if isinstance(v, str) and len(v) > 400:
+            v = v[:400] + "…"
+        elif isinstance(v, (list, tuple)) and len(v) > 30:
+            v = list(v[:30])
+        out[k] = v
+    return out
+
+
+def daily_submitted_count(platform: str, day: str | None = None) -> int:
+    """某个平台在指定日期（默认今天，本地时间）已真实投递的数量。"""
+    day = day or datetime.now().strftime("%Y-%m-%d")
+    try:
+        apps = load_applications()
+    except Exception:  # noqa: BLE001
+        return 0
+    n = 0
+    for k, v in (apps.get("applied") or {}).items():
+        if not str(k).startswith(platform + ":") or not isinstance(v, dict):
+            continue
+        if v.get("status") != "submitted":
+            continue
+        if str(v.get("submitted_at") or "")[:10] == day:
+            n += 1
+    return n
+
+
+def effective_limit(platform: str, requested: int | None, daily_limit: int) -> tuple[int, int, int]:
+    """跨多次运行生效的每日上限。返回 (本次可用名额, 今日已投, 今日剩余额度)。"""
+    used = daily_submitted_count(platform)
+    remain = max(0, int(daily_limit) - used)
+    want = remain if requested is None else max(0, int(requested))
+    return min(want, remain), used, remain
+
+
+def cleanup_old_files(screenshot_days: int = 30, step_log_days: int = 14) -> dict:
+    """清理过期截图 / 步骤日志（不删 applications/profile/config）。返回删除数量。"""
+    removed = {"screenshots": 0, "step_logs": 0}
+    now = time.time()
+    try:
+        if screenshot_days > 0 and SCREEN_DIR.exists():
+            for f in SCREEN_DIR.iterdir():
+                if f.is_file() and now - f.stat().st_mtime > screenshot_days * 86400:
+                    try:
+                        f.unlink()
+                        removed["screenshots"] += 1
+                    except OSError:
+                        pass
+        step_dir = DATA_DIR / "auto_runs" / "steps"
+        if step_log_days > 0 and step_dir.exists():
+            for f in step_dir.iterdir():
+                if f.is_file() and now - f.stat().st_mtime > step_log_days * 86400:
+                    try:
+                        f.unlink()
+                        removed["step_logs"] += 1
+                    except OSError:
+                        pass
+    except Exception:  # noqa: BLE001
+        pass
+    return removed
+
+
 def _rec_ts(rec) -> str:
     """投递记录里用于比较新旧的时间戳（没有就返回空串）。"""
     if not isinstance(rec, dict):
@@ -549,15 +698,22 @@ def save_applications(data: dict) -> None:
             if s not in seen:
                 disk["log"].append(e)
                 seen.add(s)
+        # 去重/精简（去掉 detail_head 等大字段）+ 只保留最近 MAX_APP_LOG 条
+        slim: list[dict] = []
+        seen_slim: set[str] = set()
+        for e in disk["log"]:
+            se = slim_log_entry(e)
+            sj = json.dumps(se, sort_keys=True, ensure_ascii=False)
+            if sj not in seen_slim:
+                seen_slim.add(sj)
+                slim.append(se)
         out = {
             "applied": disk["applied"],
-            "log": disk["log"],
+            "log": slim[-MAX_APP_LOG:],
             "updated_at": datetime.now().isoformat(timespec="seconds"),
         }
-        tmp = APPLICATIONS_FILE.with_name(APPLICATIONS_FILE.name + f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, APPLICATIONS_FILE)
+        atomic_write_json(APPLICATIONS_FILE, out)
         # 同步回内存，后续再 save 时不会把旧内容当新变化
         data["applied"] = disk["applied"]
-        data["log"] = disk["log"]
+        data["log"] = out["log"]
         data["updated_at"] = out["updated_at"]

@@ -26,6 +26,7 @@ from collections import Counter
 from datetime import datetime
 
 import core
+import waits
 import rules
 
 CONFIG_FILE = core.ROOT / "config.json"
@@ -150,7 +151,7 @@ def fetch_page(url: str) -> list[dict]:
                     " || /暂无|没有找到|无相关/.test((document.body && document.body.innerText) || '')",
                     timeout=25,
                 )
-                time.sleep(1.2)  # 等卡片上的传感器/按钮渲染完整
+                waits.sleep(1.2)  # 等卡片上的传感器/按钮渲染完整
                 cards = c.js(CARD_JS) or []
                 if not cards:
                     body = c.body_text()[:3000]
@@ -163,7 +164,7 @@ def fetch_page(url: str) -> list[dict]:
                 c.close()
         except Exception as exc:  # noqa: BLE001
             print(f"[WARN] 第 {attempt} 次抓取失败: {exc}")
-            time.sleep(2)
+            waits.sleep(2)
     return []
 
 
@@ -244,7 +245,7 @@ def main() -> int:
                 card["keyword"] = kw
                 card["city_code"] = city
             cards.extend(got)
-            time.sleep(random.uniform(1.5, 3.0))
+            waits.wait_search()
 
     best: dict[str, dict] = {}
     for card in cards:
@@ -268,12 +269,11 @@ def main() -> int:
     for jid, job in best.items():
         # 规则用规整后的月薪文案计算（页面原文保留在 salary_text 里用于展示）
         probe_job = dict(job, salary_text=normalize_salary(job.get("salary_text", "")))
+        probe_job["card_salary_known"] = bool(probe_job.get("salary_text"))
         ev = rules.evaluate(probe_job, cfg.get("rules"), card_level=True)
         job.update(ev)
         job["salary_norm"] = probe_job["salary_text"]
-        job["salary_min_k"] = probe_job.get("salary_min_k")
-        job["salary_max_k"] = probe_job.get("salary_max_k")
-        job["salary_months"] = probe_job.get("salary_months")
+        job["card_salary_known"] = probe_job["card_salary_known"]
         job["score"] = rules.relevance_score(probe_job, cfg.get("rules"))
         job["applied_before"] = jid in applied_ids or bool(job.get("card_applied"))
         jobs.append(job)
@@ -288,7 +288,7 @@ def main() -> int:
         "total": len(jobs),
         "jobs": jobs,
     }
-    JOBS_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    core.atomic_write_json(JOBS_FILE, payload)
     write_markdown(jobs, cities)
 
     n_ok = sum(1 for j in jobs if j["verdict"] == "ok")

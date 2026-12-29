@@ -20,6 +20,7 @@ import urllib.parse
 from datetime import datetime
 
 import core
+import waits
 import rules
 
 CONFIG_FILE = core.ROOT / "config.json"
@@ -93,7 +94,7 @@ def fetch_page(cards_url: str) -> list[dict]:
                 c.close()
         except Exception as exc:  # noqa: BLE001
             print(f"[WARN] 第 {attempt} 次抓取失败: {exc}")
-            time.sleep(2)
+            waits.sleep(2)
     return []
 
 
@@ -108,7 +109,7 @@ def collect(keywords, pages, cities) -> list[dict]:
                 for card in cards:
                     card["keyword"] = kw
                 all_cards.extend(cards)
-                time.sleep(random.uniform(1.5, 3.0))
+            waits.wait_search()
     return all_cards
 
 
@@ -208,7 +209,7 @@ def main() -> int:
         "total": len(jobs),
         "jobs": jobs,
     }
-    JOBS_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    core.atomic_write_json(JOBS_FILE, payload)
     write_markdown(jobs, applied_ids)
 
     n_ok = sum(1 for j in jobs if j["verdict"] == "ok")

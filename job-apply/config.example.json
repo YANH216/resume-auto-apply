@@ -42,7 +42,10 @@
       "<技能栈加分词1>"
     ],
     "salary_min_k": 0,
+    "salary_upper_ratio": 1.5,
     "require_months": 13,
+    "weak_outsourcing_threshold": 2,
+    "rejected_cache_days": 7,
     "expectations": [],
     "max_age_days": 60,
     "warn_age_days": 30,
@@ -63,6 +66,10 @@
     "daily_limit": 15,
     "min_delay_seconds": 20,
     "max_delay_seconds": 45,
+    "send_retries": {
+      "max_attempts": 3,
+      "backoff_minutes": 120
+    },
     "ai_note": "【AI 投递】您好，我是<你的名字>，看到「{title}」岗位与我的经历比较匹配。这条消息和简历由我本人开发的「简历自动投递 AI」筛选并自动投递，期待与您进一步沟通～",
     "auto_reply": {
       "enabled": true,
@@ -82,7 +89,22 @@
     "claude_cmd": "claude",
     "timeout_seconds": 900,
     "max_budget_usd": 0.5,
+    "max_per_day": 2,
     "permission_mode": "acceptEdits",
     "allowed_tools": "Read,Edit,Write,Glob,Grep,Bash"
-  }
+  },
+  "waits": {
+    "scale": 1.0,
+    "max_single": 60,
+    "search_min": 1.5,
+    "search_max": 3.0,
+    "resume_between": 2.5,
+    "cond_timeout": 20,
+    "cond_interval": 0.3
+  },
+  "retention": {
+    "screenshots_days": 30,
+    "step_logs_days": 14
+  },
+  "auto_login_wait_seconds": 20
 }

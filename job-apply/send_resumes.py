@@ -33,6 +33,7 @@ import time
 from datetime import datetime, timedelta
 
 import core
+import waits
 import skill_health
 
 STATE_FILE = core.DATA_DIR / "resume_requests.json"
@@ -49,6 +50,10 @@ RESUME_NOT_REQUEST = [
     r"简历.{0,6}(不合适|不符合|不匹配|未通过|不通过|已收到|收到|已看|看过|已阅|已查看|已过|已转|已推荐)",
     r"(已收到|收到)(了)?(你的|您的)?简历",
     r"(不要|别)(再)?(发|投)简历",
+    # 婉拒 / 人才库 / 岗位关闭等：不是索要简历（如「不符合岗位要求，将您的简历录入企业人才库」）
+    r"(不符合|不太符合|不匹配|不合适|不太合适|暂不考虑|不考虑|已招满|岗位已关|职位已关|已结束招聘)",
+    r"(录入|放入|加入|转入|纳入).{0,8}(人才库|简历库)",
+    r"(婉拒|感谢.{0,8}投递|祝.{0,8}顺利|感谢.{0,6}关注)",
 ]
 RESUME_NOT_REQUEST_RE = [re.compile(p) for p in RESUME_NOT_REQUEST]
 
@@ -59,7 +64,8 @@ RESUME_REQUEST = [
     # 简历… + 发/给/提供/看看…
     r"(简历|履历|resume|cv)\s*.{0,8}(发|给|提供|传|过来|拿来|看看|看下|看一下|发我|发一下|发一份|发份|方便|呢|呗|来一份)",
     # 要/需要/想要/求/能否/方便/麻烦… + 简历
-    r"(要|需要|想要|求|索取|看下|看看|看一下|能否|能不能|方便|麻烦|有没有)\s*.{0,8}(一份|份|下|你的|您的|我的)?\s*(简历|履历|resume|cv)",
+    # 「要」不能吃进「要求」；「求」不能吃进「要求/请求」（之前把「不符合岗位要求…将您的简历录入人才库」误判成索要简历）
+    r"(需要|想要|要(?!求)|(?<![要请])求|索取|看下|看看|看一下|能否|能不能|方便|麻烦|有没有)\s*.{0,8}(一份|份|下|你的|您的|我的)?\s*(简历|履历|resume|cv)",
     # 有简历吗 / 有份简历吗
     r"有\s*(你的|您的|一份|份)?\s*(简历|履历)\s*(吗|么|嘛|呢)",
     # 英文
@@ -157,6 +163,8 @@ def _fmt_actions(acts: dict) -> str:
         parts.append("简历已发送")
     elif rs == "closed":
         parts.append(f"无法发送简历（{r.get('detail', '')}）")
+    elif rs == "retry_backoff":
+        parts.append(f"简历暂不重试（{r.get('detail', '')}）")
     elif rs in ("failed", "partial"):
         parts.append(f"简历发送失败（{r.get('detail', '')}）")
     q = acts.get("reply") or {}
@@ -167,7 +175,55 @@ def _fmt_actions(acts: dict) -> str:
         parts.append("自动回复已发送")
     elif qs == "failed":
         parts.append(f"自动回复失败（{q.get('detail', '')}）")
+    elif qs == "retry_backoff":
+        parts.append(f"自动回复暂不重试（{q.get('detail', '')}）")
     return "，".join(parts) or "无动作"
+
+
+def _retry_cfg(state: dict | None = None) -> tuple[int, int]:
+    """发送失败的重试配置：最多尝试次数 / 退避分钟数（config.json → apply.send_retries）。"""
+    try:
+        r = ((load_config().get("apply") or {}).get("send_retries") or {})
+        return int(r.get("max_attempts", 3)), int(r.get("backoff_minutes", 120))
+    except Exception:  # noqa: BLE001
+        return 3, 120
+
+
+def _retry_blocked(state: dict, key: str, action: str, max_attempts: int, backoff_minutes: int) -> str | None:
+    """检查该会话的某动作（resume/reply）是否处于失败退避或达到最大重试次数。"""
+    rec = (((state.get("attempts") or {}).get(key) or {}).get(action) or {})
+    try:
+        count = int(rec.get("count") or 0)
+    except Exception:  # noqa: BLE001
+        count = 0
+    if max_attempts > 0 and count >= max_attempts:
+        return f"已失败 {count} 次，达到上限，不再自动重试"
+    if backoff_minutes > 0 and rec.get("last_attempt_at"):
+        try:
+            last = datetime.fromisoformat(str(rec["last_attempt_at"]))
+        except Exception:  # noqa: BLE001
+            last = None
+        if last is not None:
+            mins = (datetime.now() - last).total_seconds() / 60.0
+            if 0 <= mins < backoff_minutes:
+                return f"上次失败于 {int(mins)} 分钟前，退避中（{backoff_minutes} 分钟后再试）"
+    return None
+
+
+def _note_attempt(state: dict, key: str, action: str, ts: str, detail: str) -> None:
+    att = state.setdefault("attempts", {})
+    per = att.setdefault(key, {})
+    prev = per.get(action) or {}
+    per[action] = {"count": int(prev.get("count") or 0) + 1, "last_attempt_at": ts, "last_detail": str(detail)[:200]}
+
+
+def _clear_attempt(state: dict, key: str, action: str) -> None:
+    att = state.get("attempts") or {}
+    per = att.get(key)
+    if isinstance(per, dict) and action in per:
+        per.pop(action, None)
+        if not per:
+            att.pop(key, None)
 
 
 def _process_actions(base: dict, state: dict, submit: bool,
@@ -185,31 +241,48 @@ def _process_actions(base: dict, state: dict, submit: bool,
         res = {**base, "actions": acts, "status": "dry_run_ready"}
         _record(state, res)
         return res
+    max_attempts, backoff_minutes = _retry_cfg()
     if acts["resume"]["status"] == "pending":
-        status, detail = send_resume_fn()
-        acts["resume"] = {"status": status, "detail": detail}
-        if str(status).startswith("sent"):
-            state["handled"][key] = {"sig": sig, "at": ts, "status": status,
-                                     "text": (base.get("request_text") or "")[:120]}
-            _mark_applied_field(key, resume_sent_at=ts, resume_sent_to_request=True)
-        elif status == "closed":
-            # 职位已下线/删除，平台不让发 → 记成终结状态，以后不再重试
-            state["handled"][key] = {"sig": sig, "at": ts, "status": "skipped_job_closed",
-                                     "text": (base.get("request_text") or "")[:120]}
+        blocked = _retry_blocked(state, key, "resume", max_attempts, backoff_minutes)
+        if blocked:
+            acts["resume"] = {"status": "retry_backoff", "detail": blocked}
+        else:
+            status, detail = send_resume_fn()
+            acts["resume"] = {"status": status, "detail": detail}
+            if str(status).startswith("sent"):
+                state["handled"][key] = {"sig": sig, "at": ts, "status": status,
+                                         "text": (base.get("request_text") or "")[:120]}
+                _clear_attempt(state, key, "resume")
+                _mark_applied_field(key, resume_sent_at=ts, resume_sent_to_request=True)
+            elif status == "closed":
+                # 职位已下线/删除，平台不让发 → 记成终结状态，以后不再重试
+                state["handled"][key] = {"sig": sig, "at": ts, "status": "skipped_job_closed",
+                                         "text": (base.get("request_text") or "")[:120]}
+            else:
+                _note_attempt(state, key, "resume", ts, detail)
     if acts["reply"]["status"] == "pending":
-        ok = bool(send_text_fn(reply_text))
-        acts["reply"] = {"status": "sent" if ok else "failed",
-                         "detail": "已发送自动回复" if ok else "自动回复发送失败"}
-        if ok:
-            state["replied"][key] = {"sig": sig, "at": ts, "status": "sent", "text": reply_text[:120]}
-            _mark_applied_field(key, auto_reply_at=ts)
-    sts = [a["status"] for a in acts.values() if a["status"] not in ("already_handled", "not_needed", "disabled", "closed")]
+        blocked = _retry_blocked(state, key, "reply", max_attempts, backoff_minutes)
+        if blocked:
+            acts["reply"] = {"status": "retry_backoff", "detail": blocked}
+        else:
+            ok = bool(send_text_fn(reply_text))
+            acts["reply"] = {"status": "sent" if ok else "failed",
+                             "detail": "已发送自动回复" if ok else "自动回复发送失败"}
+            if ok:
+                state["replied"][key] = {"sig": sig, "at": ts, "status": "sent", "text": reply_text[:120]}
+                _clear_attempt(state, key, "reply")
+                _mark_applied_field(key, auto_reply_at=ts)
+            else:
+                _note_attempt(state, key, "reply", ts, "自动回复发送失败")
+    sts = [a["status"] for a in acts.values() if a["status"] not in ("already_handled", "not_needed", "disabled", "closed", "retry_backoff")]
     if sts and all(str(s).startswith("sent") for s in sts):
         status = "sent"
     elif any(str(s).startswith("sent") for s in sts):
         status = "partial"
     elif str(acts["resume"].get("status")) == "closed":
         status = "skipped_job_closed"
+    elif sts == [] and any(str(a.get("status")) == "retry_backoff" for a in acts.values()):
+        status = "skipped_retry_backoff"
     else:
         status = "failed"
     res = {**base, "actions": acts, "status": status}
@@ -348,17 +421,19 @@ def load_state() -> dict:
             d = json.loads(STATE_FILE.read_text(encoding="utf-8"))
             d.setdefault("handled", {})
             d.setdefault("replied", {})
+            d.setdefault("attempts", {})
             d.setdefault("log", [])
             return d
         except Exception:  # noqa: BLE001
             pass
-    return {"updated_at": "", "handled": {}, "replied": {}, "log": []}
+    return {"updated_at": "", "handled": {}, "replied": {}, "attempts": {}, "log": []}
 
 
 def save_state(state: dict) -> None:
     state["updated_at"] = datetime.now().isoformat(timespec="seconds")
     state["log"] = state.get("log", [])[-500:]
-    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    with core.file_lock("resume_requests"):
+        core.atomic_write_json(STATE_FILE, state)
 
 
 def _record(state: dict, res: dict) -> None:
@@ -454,7 +529,14 @@ def boss_send_resume(c) -> tuple[str, str]:
         return "failed", "「发简历」按钮不可见"
 
     c.mouse_click(pos["x"], pos["y"])
-    time.sleep(1.8)
+    # 条件等待：确认弹窗 / 上传弹窗出现就继续（不再固定等 1.8s，页面慢时最多等 5s）
+    waits.wait_until(
+        c,
+        "(() => { const v = e => e && e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0; "
+        "return [...document.querySelectorAll('.panel-resume, .upload-resume-dialog')].some(v); })()",
+        timeout=5, interval=0.2,
+    )
+    waits.sleep(0.2)
 
     panel = c.js(r"""(() => {
       const vis = el => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
@@ -479,7 +561,7 @@ def boss_send_resume(c) -> tuple[str, str]:
             new = after[n_before:]
             if any(("简历" in (m.get("all") or "")) or ("已发送" in (m.get("all") or "")) for m in new):
                 break
-            time.sleep(0.8)
+            waits.sleep(0.8)
         new = after[n_before:]
         if any(("简历" in (m.get("all") or "")) or ("已发送" in (m.get("all") or "")) for m in new):
             return "sent", "已直接发送简历（对方有求简历卡片时无需确认弹窗；对话出现「附件简历已发送给Boss」消息）"
@@ -497,7 +579,7 @@ def boss_send_resume(c) -> tuple[str, str]:
     if not ok_pos:
         return "failed", "确认弹窗里找不到「确定」按钮"
     c.mouse_click(ok_pos["x"], ok_pos["y"])
-    time.sleep(3.0)
+    waits.sleep(3.0)
 
     deadline = time.time() + 10
     after = before
@@ -507,9 +589,9 @@ def boss_send_resume(c) -> tuple[str, str]:
         if any("简历" in (m.get("all") or "") or "已发送给对方" in (m.get("all") or "") for m in new):
             break
         if len(after) > n_before and any(m.get("self") or m.get("system") for m in new):
-            time.sleep(1.0)
+            waits.sleep(1.0)
             break
-        time.sleep(1.0)
+        waits.sleep(1.0)
     new = after[n_before:]
     if any(("已发送给对方" in (m.get("all") or "")) or ("点击预览附件简历" in (m.get("all") or "")) or
            ("简历" in (m.get("all") or "") and ("已发送" in (m.get("all") or "") or "已同意" in (m.get("all") or "")))
@@ -563,11 +645,11 @@ def boss_send_text(c, text: str) -> bool:
         if not _focus():
             return False
         c.cmd("Input.insertText", {"text": text})
-        time.sleep(0.8)
+        waits.sleep(0.8)
         c.cmd("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13, "text": "\r"})
         c.cmd("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})
         for _ in range(8):
-            time.sleep(0.5)
+            waits.sleep(0.5)
             if _sent():
                 return True
         # 兜底：点「发送」按钮
@@ -589,7 +671,7 @@ def boss_send_text(c, text: str) -> bool:
             else:
                 c.js("(() => { const b = document.querySelector('button.btn-send, .btn-send'); if (b) b.click(); return !!b; })()")
             for _ in range(8):
-                time.sleep(0.5)
+                waits.sleep(0.5)
                 if _sent():
                     return True
         return False
@@ -611,7 +693,7 @@ def process_boss(submit: bool, only_jobs: set[str], state: dict, reply_text: str
         if not c.wait_for("document.querySelectorAll('.user-list li').length > 0", timeout=20):
             skill_health.note("BOSS直聘", "聊天页会话列表加载失败（.user-list li 为空）", c.url())
             return results
-        time.sleep(2.0)
+        waits.sleep(2.0)
         convs = c.js(BOSS_LIST_JS) or []
         print(f"[resume][BOSS直聘] 会话 {len(convs)} 个（检查最近 {days} 天内对方有回复的会话）")
         now = datetime.now()
@@ -624,7 +706,7 @@ def process_boss(submit: bool, only_jobs: set[str], state: dict, reply_text: str
                 continue
             if not _boss_click_item(c, cv["idx"]):
                 continue
-            time.sleep(2.2)
+            waits.sleep(2.2)
             posi = c.js(BOSS_POS_JS) or ""
             msgs = c.js(BOSS_MSG_JS) or []
             # 边界 = 我方最后一条消息之后（系统消息不算边界；简历/自动回复各按「同一会话从头到尾只做一次」去重）
@@ -666,7 +748,7 @@ def process_boss(submit: bool, only_jobs: set[str], state: dict, reply_text: str
             results.append(res)
             print(f"[resume][BOSS直聘] {cv.get('name')}｜{cv.get('company')}｜{posi[:30]} → {res['status']}（{_fmt_actions(res['actions'])}）：{last_text[:60]}")
             if submit:
-                time.sleep(2.5)
+                waits.sleep(2.5)
     finally:
         c.close()
     return results
@@ -729,7 +811,7 @@ def _liepin_open_im(c) -> bool:
         if first:
             c.goto(LIE_IM_HOME, wait=2.5)
             c.wait_for("document.body && document.body.innerText.length > 200", timeout=15)
-            time.sleep(1.5)
+            waits.sleep(1.5)
         if c.js("document.querySelectorAll('.im-ui-contact-list-item').length") > 0:
             return True
         pos = c.js(r"""(() => {
@@ -781,7 +863,7 @@ def liepin_send_resume(c) -> tuple[str, str]:
     if not pos:
         return "failed", "聊天窗里找不到「发简历」按钮"
     c.mouse_click(pos["x"], pos["y"])
-    time.sleep(1.5)
+    waits.sleep(1.5)
 
     ok = c.wait_for(
         "[...document.querySelectorAll('button')].some(b => (b.innerText||'').trim() === '立即投递' && b.getBoundingClientRect().width > 0)",
@@ -789,7 +871,7 @@ def liepin_send_resume(c) -> tuple[str, str]:
     )
     if not ok:
         return "failed", "点击「发简历」后未出现「选择附件简历」弹窗"
-    time.sleep(0.8)
+    waits.sleep(0.8)
     pos2 = c.js(r"""(() => {
       const b = [...document.querySelectorAll('button')].find(b => (b.innerText || '').trim() === '立即投递');
       if (!b) return null;
@@ -800,7 +882,7 @@ def liepin_send_resume(c) -> tuple[str, str]:
     if not pos2:
         return "failed", "弹窗里找不到「立即投递」按钮"
     c.mouse_click(pos2["x"], pos2["y"])
-    time.sleep(3.0)
+    waits.sleep(3.0)
 
     deadline = time.time() + 8
     after = before
@@ -813,7 +895,7 @@ def liepin_send_resume(c) -> tuple[str, str]:
             return "sent", "已发送简历（对话里出现简历卡片）"
         if len(msgs) > n_before:
             break
-        time.sleep(1.0)
+        waits.sleep(1.0)
     after = c.js(LIE_CHAT_JS) or {"msgs": []}
     if len(after.get("msgs") or []) > n_before:
         return "sent_unverified", "对话新增了消息（未识别到简历卡片）"
@@ -854,7 +936,7 @@ def liepin_send_text(c, text: str) -> bool:
         if not focused:
             return False
         c.cmd("Input.insertText", {"text": text})
-        time.sleep(0.8)
+        waits.sleep(0.8)
         st = c.js(r"""(() => {
           const cont = document.querySelector('.im-ui-chat-container') || document;
           const btn = [...cont.querySelectorAll('button')].find(b => (b.innerText || '').trim() === '发送');
@@ -873,7 +955,7 @@ def liepin_send_text(c, text: str) -> bool:
             c.cmd("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13, "text": "\r"})
             c.cmd("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})
         for _ in range(10):
-            time.sleep(0.5)
+            waits.sleep(0.5)
             if _sent():
                 return True
         return False
@@ -890,7 +972,7 @@ def process_liepin(submit: bool, only_jobs: set[str], state: dict, reply_text: s
         if not _liepin_open_im(c):
             skill_health.note("猎聘", "「我的沟通」联系人列表打不开（.im-ui-contact-list-item 为空）", c.url())
             return results
-        time.sleep(1.0)
+        waits.sleep(1.0)
         contacts = c.js(LIE_LIST_JS) or []
         print(f"[resume][猎聘] 沟通联系人 {len(contacts)} 个（检查最近 {days} 天内对方有回复的会话）")
         now = datetime.now()
@@ -905,7 +987,7 @@ def process_liepin(submit: bool, only_jobs: set[str], state: dict, reply_text: s
                 continue
             if not c.wait_for("!!document.querySelector('.im-ui-chat-container')", timeout=8):
                 continue
-            time.sleep(1.6)
+            waits.sleep(1.6)
             chat = c.js(LIE_CHAT_JS) or {}
             head = chat.get("head") or ""
             msgs = chat.get("msgs") or []
@@ -943,7 +1025,7 @@ def process_liepin(submit: bool, only_jobs: set[str], state: dict, reply_text: s
             results.append(res)
             print(f"[resume][猎聘] {ct.get('name')}｜{ct.get('sub') or ''}｜{head[:60]} → {res['status']}（{_fmt_actions(res['actions'])}）：{last_text[:60]}")
             if submit:
-                time.sleep(2.5)
+                waits.sleep(2.5)
     finally:
         c.close()
     return results
@@ -1009,7 +1091,7 @@ def _zhaopin_close_dialog(c) -> bool:
           return false;
         })()""")
         if closed:
-            time.sleep(0.4)
+            waits.sleep(0.4)
         return bool(closed)
     except Exception:  # noqa: BLE001
         return False
@@ -1050,7 +1132,7 @@ def _zhaopin_handle_dialog(c) -> dict:
         })()""")
         if dlg:
             break
-        time.sleep(0.5)
+        waits.sleep(0.5)
     if not dlg:
         return {"found": False, "clicked": False, "info": {}}
 
@@ -1074,7 +1156,7 @@ def _zhaopin_handle_dialog(c) -> dict:
             })()""".replace("__IDX__", str(int(pick["i"]))))
             if pos:
                 c.mouse_click(pos["x"], pos["y"])
-                time.sleep(0.8)
+                waits.sleep(0.8)
 
     btn_pos = c.js(r"""(() => {
       const d = [...document.querySelectorAll('.im-dialog')].find(x => { const r = x.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
@@ -1112,7 +1194,7 @@ def zhaopin_send_resume(c, req_idx: int | None) -> tuple[str, str]:
         if not pos:
             return "failed", "索要简历卡片里找不到「同意/发附件」按钮"
         c.mouse_click(pos["x"], pos["y"])
-        time.sleep(2.0)
+        waits.sleep(2.0)
     else:
         pos = c.js(r"""(() => {
           const b = document.querySelector('.im-send-resume-nav__chip');
@@ -1129,13 +1211,13 @@ def zhaopin_send_resume(c, req_idx: int | None) -> tuple[str, str]:
         if pos.get("err"):
             return "failed", "找不到可用的「发简历」按钮"
         c.mouse_click(pos["x"], pos["y"])
-        time.sleep(2.0)
+        waits.sleep(2.0)
 
     dlg = _zhaopin_handle_dialog(c)
     if dlg.get("found") and not dlg.get("clicked"):
         return "failed", "发送简历弹窗里找不到可用的「发送/确定」按钮"
 
-    time.sleep(1.5)
+    waits.sleep(1.5)
     deadline = time.time() + 8
     after = before
     while time.time() < deadline:
@@ -1156,7 +1238,7 @@ def zhaopin_send_resume(c, req_idx: int | None) -> tuple[str, str]:
                 c.js("(() => { const b = document.querySelector('.im-dialog__close'); if (b) b.click(); return !!b; })()")
             except Exception:  # noqa: BLE001
                 pass
-            time.sleep(0.5)
+            waits.sleep(0.5)
             return "closed", "该职位已下线或删除，平台不允许发送简历"
         # 索要卡片：同意后卡片会变成「已同意」（.im-msg-11__processed--agree），不一定会新增消息气泡
         if req_idx is not None and req_idx < len(bubbles) and bubbles[req_idx].get("agreed"):
@@ -1166,7 +1248,7 @@ def zhaopin_send_resume(c, req_idx: int | None) -> tuple[str, str]:
                 return "sent", "已发送简历（页面提示「发送简历成功」）"
         except Exception:  # noqa: BLE001
             pass
-        time.sleep(1.0)
+        waits.sleep(1.0)
     return "failed", "点击发送后对话里没有出现新消息（卡片也未变为已同意）"
 
 
@@ -1202,7 +1284,7 @@ def zhaopin_send_text(c, text: str) -> bool:
         if not focused:
             return False
         c.cmd("Input.insertText", {"text": text})
-        time.sleep(0.9)
+        waits.sleep(0.9)
         pos = c.js(r"""(() => {
           const btn = document.querySelector('button.im-sender__send-btn');
           if (!btn) return null;
@@ -1219,7 +1301,7 @@ def zhaopin_send_text(c, text: str) -> bool:
         else:
             c.js("(() => { const b = document.querySelector('button.im-sender__send-btn'); if (b) b.click(); return !!b; })()")
         for _ in range(10):
-            time.sleep(0.5)
+            waits.sleep(0.5)
             if _sent():
                 return True
         return False
@@ -1241,7 +1323,7 @@ def process_zhaopin(submit: bool, only_jobs: set[str], state: dict, reply_text: 
         if not c.wait_for("document.querySelectorAll('.im-session-item').length > 0", timeout=20):
             skill_health.note("智联招聘", "IM 会话列表加载失败（.im-session-item 为空）", c.url())
             return results
-        time.sleep(2.0)
+        waits.sleep(2.0)
         sessions = c.js(ZHAOPIN_LIST_JS) or []
         print(f"[resume][智联招聘] 会话 {len(sessions)} 个（检查最近 {days} 天内对方有回复的会话）")
         now = datetime.now()
@@ -1261,7 +1343,7 @@ def process_zhaopin(submit: bool, only_jobs: set[str], state: dict, reply_text: 
             chat = None
             want_name = norm(sv.get("name") or "")
             for _ in range(12):
-                time.sleep(0.7)
+                waits.sleep(0.7)
                 ch = c.js(ZHAOPIN_CHAT_JS) or {"bubbles": [], "header": {}}
                 got_name = norm((ch.get("header") or {}).get("name") or "")
                 chat = ch
@@ -1270,7 +1352,7 @@ def process_zhaopin(submit: bool, only_jobs: set[str], state: dict, reply_text: 
             else:
                 print(f"[resume][智联招聘] {sv.get('name')}｜{sv.get('company')}：会话没有切过去，跳过")
                 continue
-            time.sleep(0.8)
+            waits.sleep(0.8)
             chat = c.js(ZHAOPIN_CHAT_JS) or chat or {"bubbles": [], "header": {}}
             bubbles = chat.get("bubbles") or []
             last_self = max([b["i"] for b in bubbles if b.get("self")], default=-1)
@@ -1313,7 +1395,7 @@ def process_zhaopin(submit: bool, only_jobs: set[str], state: dict, reply_text: 
             results.append(res)
             print(f"[resume][智联招聘] {sv.get('name')}｜{sv.get('company')}｜{sv.get('job')} → {res['status']}（{_fmt_actions(res['actions'])}）：{req_text[:60]}")
             if submit:
-                time.sleep(2.5)
+                waits.sleep(2.5)
     finally:
         c.close()
     return results
