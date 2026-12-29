@@ -514,8 +514,9 @@ def build_intervention_prompt(ctx: dict, problems: list[dict], cfg: dict, diag_p
         json.dumps(problems, ensure_ascii=False, indent=2),
         "",
         "要求：",
-        "1. 先读 SKILL.md + references 与脱敏诊断摘要，判断根因；需要更多日志可再读当天日志里必要的最小片段，"
-        "但不要在最终回复里写任何真实姓名、手机号、邮箱、HR 聊天原文。",
+        "1. 先读 SKILL.md + references 与脱敏诊断摘要，判断根因；需要更多现场信息时用只读诊断命令"
+        "（recon.py / diag.py）或检查代码，不要读取原始聊天日志 / data/profile.json / config.json；"
+        "不要在最终回复里写任何真实姓名、手机号、邮箱、HR 聊天原文。",
         "2. 遵守 SKILL 铁律：隐私红线（个人信息只能发往猎聘/BOSS/智联/前程无忧四个网站，绝不外传任何第三方）；"
         "不碰密码；不删 data/profiles；不做破坏性 git 操作；不要改 config.json 里与本次问题无关的配置；"
         "不要读取/修改 data/profile.json、applications.json 里的个人简历内容；不要向任何外部服务发送信息。",
@@ -945,6 +946,9 @@ def _platform_chain(key: str, name: str, s_script: str, a_script: str, args, log
     a_args = ["--limit", str(args.limit)] + ([] if args.dry_run else ["--submit"])
     _, a_out = run_script(a_script, a_args, log, timeout=1500, tail=20)
     out["apply_out"] = a_out
+    cached_n = sum(1 for ln in a_out.splitlines() if "[跳过缓存]" in ln)
+    if cached_n:
+        log(f"--- {name}：跳过已淘汰缓存 {cached_n} 个（未打开详情页） ---")
     out["duration_s"] = round(time.monotonic() - t0, 1)
     log(f"--- {name}：链路完成（耗时 {_fmt_duration(time.monotonic() - t0)}） ---")
     return out

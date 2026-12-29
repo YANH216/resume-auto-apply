@@ -31,10 +31,14 @@ $catchAction = New-ScheduledTaskAction -Execute "<你的 job-apply 目录>\.venv
 $catchHourly = New-ScheduledTaskTrigger -Once -At "10:15" -RepetitionInterval (New-TimeSpan -Minutes 60) -RepetitionDuration (New-TimeSpan -Hours 11)
 $catchLogon = New-ScheduledTaskTrigger -AtLogOn
 $catchSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 2) -MultipleInstances IgnoreNew
-Register-ScheduledTask -TaskName "JobApplyAutoCatchUp" -Action $catchAction -Trigger @($catchHourly, $catchLogon) -Settings $catchSettings -Description "错过时段补跑：若当天最新时段（10:00/15:00）未运行过，则补跑一次 auto_run.py --catch-up" -Force | Out-Null
-$c = Get-ScheduledTask -TaskName "JobApplyAutoCatchUp"
-Write-Output ("CATCHUP_STATE=" + $c.State)
-foreach ($a in $c.Actions) { Write-Output ("CATCHUP_ACTION=" + $a.Execute + " " + $a.Arguments) }
+try {
+    Register-ScheduledTask -TaskName "JobApplyAutoCatchUp" -Action $catchAction -Trigger @($catchHourly, $catchLogon) -Settings $catchSettings -Description "错过时段补跑：若当天最新时段（10:00/15:00）未运行过，则补跑一次 auto_run.py --catch-up" -Force -ErrorAction Stop | Out-Null
+    $c = Get-ScheduledTask -TaskName "JobApplyAutoCatchUp"
+    Write-Output ("CATCHUP_STATE=" + $c.State)
+    foreach ($a in $c.Actions) { Write-Output ("CATCHUP_ACTION=" + $a.Execute + " " + $a.Arguments) }
+} catch {
+    Write-Output ("CATCHUP_ERR=" + $_.Exception.Message + "（新增任务需要管理员权限：请右键以管理员身份运行 register_task.py，或手动创建）")
+}
 '''
 
 

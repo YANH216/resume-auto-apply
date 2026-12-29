@@ -344,7 +344,7 @@ def main() -> int:
     apply_cfg = cfg.get("apply", {})
     daily_limit = int(apply_cfg.get("daily_limit", 15))
     requested = args.limit if args.limit is not None else daily_limit
-    if args.ignore_daily_cap:
+    if args.ignore_daily_cap or not args.submit:
         limit = requested
     else:
         limit, used_today, remain = core.effective_limit("liepin", requested, daily_limit)
